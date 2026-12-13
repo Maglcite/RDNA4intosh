@@ -1,0 +1,41 @@
+RDNA4intosh — Third-Party Software & License Notices
+====================================================
+
+RDNA4intosh authored source code is licensed under the BSD-3-Clause License
+(see LICENSE). This project builds with or references the following third-party
+components, each governed by its own license terms:
+
+1. Linux Kernel amdgpu Driver (MIT License)
+   - Source: https://github.com/torvalds/linux (drivers/gpu/drm/amd/)
+   - Used for AMD RDNA 4 (Navi 44 / GFX1200) hardware register definitions and
+     initialization sequences. Original MIT copyright and permission notices
+     are preserved wherever definitions or sequences are derived.
+
+2. Mesa 3D Graphics Library (MIT License)
+   - Source: https://gitlab.freedesktop.org/mesa/mesa
+   - Reference and user-space RADV / ACO shader compiler and Vulkan stack.
+
+3. Acidanthera MacKernelSDK (BSD-3-Clause / Apple Public Source License 2.0)
+   - Source: https://github.com/acidanthera/MacKernelSDK
+   - macOS kernel extension headers and build libraries.
+
+4. RedNavi (BSD-3-Clause License)
+   - Source: https://github.com/Helemen7/RedNavi
+   - Architectural reference for macOS AMD GPU kernel driver structure.
+
+5. Standalone AIR-to-SPIR-V Translator (LGPL-3.0 License)
+   - If built/distributed, the standalone AIR-to-SPIR-V translator dynamic
+     library is licensed separately under the GNU Lesser General Public License
+     v3.0 (LGPL-3.0) and dynamically linked so users can relink or replace it
+     independently of BSD-3-Clause components.
+
+6. AMD GPU Binary Firmware (LICENSE.amdgpu)
+   - Source: linux-firmware (amdgpu/*.bin)
+   - Unmodified binary microcode redistributed/fetched strictly under AMD's
+     LICENSE.amdgpu terms. No disassembly, decompilation, or modification is
+     performed.
+
+7. Build Toolchain Components (downloaded into .toolchain/, not distributed)
+   - Python (PSF License), Meson (Apache-2.0), Ninja (Apache-2.0),
+     CMake (BSD-3-Clause), pkgconf (ISC), Khronos SPIRV-Headers / SPIRV-Tools /
+     glslang / Vulkan-Headers / Vulkan-Loader (Apache-2.0 / MIT / BSD).

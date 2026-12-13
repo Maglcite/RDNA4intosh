@@ -1,0 +1,39 @@
+# Local toolchain & third-party clones
+.toolchain/
+third_party/
+
+# Build, backup & packaging outputs
+build/
+dist/
+backups/
+
+# Binary firmware blobs (fetched separately from linux-firmware)
+firmware/
+
+# Local LLVM dylibs & Rust Cargo build caches
+userspace/air2spirv/llvm19/
+**/target/
+
+# Compiled object files, shared libraries, debug symbols & local test/bench binaries
+userspace/metal-plugin/obj/
+userspace/opengl-zink/.obj/
+*.o
+*.a
+*.dylib
+*.dSYM/
+benchmarks/rx6600_gl_bench
+benchmarks/rx6600_metal_bench
+benchmarks/rx6600_gl_stutter_probe
+tests/metal/test_mtl_plugin
+tests/air/test_air2spirv
+tests/vulkan/vk_info
+tests/vulkan/vk_compute_stress
+tests/vulkan/vk_raster_msaa8x
+tests/opengl/test_gl_stack
+
+# macOS & editor noise
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

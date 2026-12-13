@@ -1,0 +1,1916 @@
+--- a/src/amd/vulkan/radv_descriptor_pool.c
++++ b/src/amd/vulkan/radv_descriptor_pool.c
+@@ -171,9 +171,11 @@
+ 
+    if (bo_size) {
+       if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
+-         enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_32BIT;
++         const enum radeon_bo_domain domain = device->ws->cs_domain(device->ws);
++         enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_32BIT |
++                                     RADEON_FLAG_CPU_ACCESS | (domain == RADEON_DOMAIN_GTT ? 0 : RADEON_FLAG_GTT_WC);
+ 
+-         result = radv_bo_create(device, &pool->base, bo_size, 32, RADEON_DOMAIN_VRAM, flags,
++         result = radv_bo_create(device, &pool->base, bo_size, 32, domain, flags,
+                                  RADV_BO_PRIORITY_DESCRIPTOR, 0, false, &pool->bo);
+          if (result != VK_SUCCESS)
+             goto fail;
+--- a/src/amd/vulkan/radv_image_view.c
++++ b/src/amd/vulkan/radv_image_view.c
+@@ -442,6 +442,16 @@
+    };
+ 
+    ac_set_mutable_cb_surface_fields(&pdev->info, &mutable_cb_state, &cb->ac);
++
++   if (pdev->info.gfx_level == GFX12 && iview->image->vk.samples >= 4) {
++      /* On GFX12 (no FMASK), clamping CB_COLOR0_FDCC_CONTROL.MAX_COMP_FRAGS to 0
++       * (1 compressed fragment max, keeping ENABLE_MAX_COMP_FRAG_OVERRIDE=1)
++       * retains full single-fragment DCC compression on interior pixels while
++       * avoiding costly multi-fragment FDCC RMW churn on 4x/8x MSAA edges and
++       * during resolve reads.
++       */
++      cb->ac.cb_dcc_control &= C_028C70_MAX_COMP_FRAGS;
++   }
+ }
+ 
+ static void
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -26,6 +26,12 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++
++#ifdef __APPLE__
++#define RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws) true
++#else
++#define RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws) ((ws)->info.is_virtio)
++#endif
+ 
+ static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+ static void radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace);
+@@ -47,7 +53,7 @@
+          flags |= AMDGPU_VM_PAGE_WRITEABLE;
+    }
+ 
+-   size = align64(size, getpagesize());
++   size = align64(size, 4096);
+ 
+    if (bo_flags & RADEON_FLAG_VM_UPDATE_WAIT) {
+       /* Wait for VM MAP updates when requested instead of delaying the updates at submit time.
+@@ -364,21 +370,63 @@
+    FREE(bo);
+ }
+ 
+-static void
+-radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+-{
+-   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+-   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+-
+-   radv_amdgpu_log_bo(ws, bo, true);
++#define RADV_AMDGPU_BO_CACHE_MAX_SIZE       (1ULL << RADV_AMDGPU_BO_CACHE_MAX_SHIFT)
++#define RADV_AMDGPU_BO_CACHE_MAX_BYTES      (64ULL * 1024ULL * 1024ULL)
++#define RADV_AMDGPU_BO_CACHE_MAX_PER_BUCKET 32u
++#define RADV_AMDGPU_BO_CACHE_FLAGS_MASK                                                                                \
++   (RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_GL2_BYPASS |                 \
++    RADEON_FLAG_READ_ONLY | RADEON_FLAG_32BIT | RADEON_FLAG_PREFER_LOCAL_BO)
++#define RADV_AMDGPU_BO_CACHE_DISALLOWED_FLAGS                                                                          \
++   (RADEON_FLAG_VIRTUAL | RADEON_FLAG_IMPLICIT_SYNC | RADEON_FLAG_REPLAYABLE | RADEON_FLAG_GFX12_ALLOW_DCC |           \
++    RADEON_FLAG_VM_PAD_1PAGE | RADEON_FLAG_ENCRYPTED | RADEON_FLAG_EMULATE_SPARSE_RESIDENCY)
+ 
+-   if (bo->base.is_virtual) {
+-      radv_amdgpu_winsys_virtual_bo_destroy(_ws, _bo);
+-      return;
+-   }
++#ifdef __APPLE__
++/* GPU-fence retirement helpers implemented in userspace/mesa-bridge/ac_apple_iokit.c */
++extern void ac_apple_bo_mark_cached(ac_drm_device *dev, ac_drm_bo bo);
++extern void ac_apple_bo_clear_cached(ac_drm_bo bo);
++extern bool ac_apple_bo_is_retired(ac_drm_device *dev, ac_drm_bo bo);
++#endif
++
++static bool
++radv_amdgpu_bo_cache_classify(const struct radv_amdgpu_winsys *ws, uint64_t size, unsigned alignment,
++                              enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags, uint8_t *out_bucket,
++                              uint64_t *out_bucket_size, uint32_t *out_flags_key)
++{
++   if (initial_domain != RADEON_DOMAIN_GTT)
++      return false;
++   if (!(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING))
++      return false;
++   if (flags & RADV_AMDGPU_BO_CACHE_DISALLOWED_FLAGS)
++      return false;
++   if (ws->debug_all_bos || ws->debug_log_bos || ws->debug_vm || ws->bo_history_logfile)
++      return false;
++   if (size == 0 || size > RADV_AMDGPU_BO_CACHE_MAX_SIZE)
++      return false;
+ 
+-   radv_amdgpu_winsys_bo_unmap(_ws, _bo, false);
++   uint64_t pow2 = util_next_power_of_two64(MAX2(size, 4096ULL));
++   unsigned shift = util_last_bit64(pow2) - 1u;
++   if (shift < RADV_AMDGPU_BO_CACHE_MIN_SHIFT)
++      shift = RADV_AMDGPU_BO_CACHE_MIN_SHIFT;
++   if (shift > RADV_AMDGPU_BO_CACHE_MAX_SHIFT)
++      return false;
+ 
++   uint64_t bucket_size = 1ULL << shift;
++   uint64_t guaranteed_va_align =
++      bucket_size >= ws->info.pte_fragment_size ? ws->info.pte_fragment_size : MIN2(bucket_size, 65536ULL);
++   if (alignment > guaranteed_va_align)
++      return false;
++
++   *out_bucket = (uint8_t)(shift - RADV_AMDGPU_BO_CACHE_MIN_SHIFT);
++   *out_bucket_size = bucket_size;
++   *out_flags_key = (uint32_t)(flags & RADV_AMDGPU_BO_CACHE_FLAGS_MASK);
++   return true;
++}
++
++static void
++radv_amdgpu_winsys_bo_destroy_real(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo, bool update_tracker)
++{
++   radv_amdgpu_winsys_bo_unmap(&ws->base, &bo->base, false);
++
+    if (ws->debug_all_bos)
+       radv_amdgpu_global_bo_list_del(ws, bo);
+ 
+@@ -393,21 +441,176 @@
+    radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
+    ac_drm_bo_free(ws->dev, bo->bo);
+ 
+-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+-      if (bo->base.vram_no_cpu_access) {
+-         p_atomic_add(&ws->alloc_tracker->allocated_vram, -align64(bo->base.size, ws->info.gart_page_size));
+-      } else {
+-         p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, -align64(bo->base.size, ws->info.gart_page_size));
++   if (update_tracker) {
++      if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
++         if (bo->base.vram_no_cpu_access) {
++            p_atomic_add(&ws->alloc_tracker->allocated_vram, -align64(bo->base.size, ws->info.gart_page_size));
++         } else {
++            p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, -align64(bo->base.size, ws->info.gart_page_size));
++         }
+       }
++
++      if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
++         p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
+    }
+ 
+-   if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
+-      p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
+-
+    ac_drm_va_range_free(bo->va_handle);
+    FREE(bo);
++}
++
++void
++radv_amdgpu_bo_cache_init(struct radv_amdgpu_winsys *ws)
++{
++   simple_mtx_init(&ws->bo_cache.lock, mtx_plain);
++   for (unsigned i = 0; i < RADV_AMDGPU_BO_CACHE_BUCKETS; i++) {
++      list_inithead(&ws->bo_cache.buckets[i]);
++      ws->bo_cache.bucket_counts[i] = 0;
++   }
++   ws->bo_cache.cached_bytes = 0;
++}
++
++static void
++radv_amdgpu_bo_cache_drain(struct radv_amdgpu_winsys *ws)
++{
++   struct list_head drain;
++   list_inithead(&drain);
++
++   simple_mtx_lock(&ws->bo_cache.lock);
++   for (unsigned i = 0; i < RADV_AMDGPU_BO_CACHE_BUCKETS; i++) {
++      list_for_each_entry_safe (struct radv_amdgpu_winsys_bo, bo, &ws->bo_cache.buckets[i], cache_link) {
++         list_del(&bo->cache_link);
++         list_addtail(&bo->cache_link, &drain);
++      }
++      ws->bo_cache.bucket_counts[i] = 0;
++   }
++   ws->bo_cache.cached_bytes = 0;
++   simple_mtx_unlock(&ws->bo_cache.lock);
++
++   list_for_each_entry_safe (struct radv_amdgpu_winsys_bo, bo, &drain, cache_link) {
++      list_del(&bo->cache_link);
++      radv_amdgpu_winsys_bo_destroy_real(ws, bo, false);
++   }
++}
++
++void
++radv_amdgpu_bo_cache_destroy(struct radv_amdgpu_winsys *ws)
++{
++   radv_amdgpu_bo_cache_drain(ws);
++   simple_mtx_destroy(&ws->bo_cache.lock);
++}
++
++static struct radv_amdgpu_winsys_bo *
++radv_amdgpu_bo_cache_pop(struct radv_amdgpu_winsys *ws, uint8_t bucket, uint32_t flags_key)
++{
++   struct radv_amdgpu_winsys_bo *found = NULL;
++
++   simple_mtx_lock(&ws->bo_cache.lock);
++#ifdef __APPLE__
++   /* Iterate oldest-first (FIFO) and only recycle BOs whose pre-free GPU
++    * submissions have retired, preventing GPU UAF without stalling. */
++   list_for_each_entry_rev (struct radv_amdgpu_winsys_bo, bo, &ws->bo_cache.buckets[bucket], cache_link) {
++      if (bo->cache_flags_key == flags_key && ac_apple_bo_is_retired(ws->dev, bo->bo)) {
++         list_del(&bo->cache_link);
++         ws->bo_cache.bucket_counts[bucket]--;
++         ws->bo_cache.cached_bytes -= bo->base.size;
++         ac_apple_bo_clear_cached(bo->bo);
++         found = bo;
++         break;
++      }
++   }
++#else
++   list_for_each_entry (struct radv_amdgpu_winsys_bo, bo, &ws->bo_cache.buckets[bucket], cache_link) {
++      if (bo->cache_flags_key == flags_key) {
++         list_del(&bo->cache_link);
++         ws->bo_cache.bucket_counts[bucket]--;
++         ws->bo_cache.cached_bytes -= bo->base.size;
++         found = bo;
++         break;
++      }
++   }
++#endif
++   simple_mtx_unlock(&ws->bo_cache.lock);
++
++   return found;
+ }
+ 
++static void
++radv_amdgpu_bo_cache_push(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
++{
++   struct list_head evict;
++   list_inithead(&evict);
++
++   const uint8_t bucket = bo->cache_bucket;
++   p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
++
++#ifdef __APPLE__
++   ac_apple_bo_mark_cached(ws->dev, bo->bo);
++#endif
++
++   simple_mtx_lock(&ws->bo_cache.lock);
++   list_add(&bo->cache_link, &ws->bo_cache.buckets[bucket]);
++   ws->bo_cache.bucket_counts[bucket]++;
++   ws->bo_cache.cached_bytes += bo->base.size;
++
++   while (ws->bo_cache.bucket_counts[bucket] > RADV_AMDGPU_BO_CACHE_MAX_PER_BUCKET) {
++      struct radv_amdgpu_winsys_bo *old =
++         list_last_entry(&ws->bo_cache.buckets[bucket], struct radv_amdgpu_winsys_bo, cache_link);
++      list_del(&old->cache_link);
++      ws->bo_cache.bucket_counts[bucket]--;
++      ws->bo_cache.cached_bytes -= old->base.size;
++      list_addtail(&old->cache_link, &evict);
++   }
++
++   while (ws->bo_cache.cached_bytes > RADV_AMDGPU_BO_CACHE_MAX_BYTES) {
++      struct radv_amdgpu_winsys_bo *old = NULL;
++      for (int i = (int)RADV_AMDGPU_BO_CACHE_BUCKETS - 1; i >= 0; i--) {
++         if (!list_is_empty(&ws->bo_cache.buckets[i])) {
++            old = list_last_entry(&ws->bo_cache.buckets[i], struct radv_amdgpu_winsys_bo, cache_link);
++            list_del(&old->cache_link);
++            ws->bo_cache.bucket_counts[i]--;
++            ws->bo_cache.cached_bytes -= old->base.size;
++            list_addtail(&old->cache_link, &evict);
++            break;
++         }
++      }
++      if (!old)
++         break;
++   }
++   simple_mtx_unlock(&ws->bo_cache.lock);
++
++   list_for_each_entry_safe (struct radv_amdgpu_winsys_bo, old, &evict, cache_link) {
++      list_del(&old->cache_link);
++#ifdef __APPLE__
++      if (!ac_apple_bo_is_retired(ws->dev, old->bo)) {
++         bool busy = false;
++         ac_drm_bo_wait_for_idle(ws->dev, old->bo, AMDGPU_TIMEOUT_INFINITE, &busy);
++      }
++#endif
++      radv_amdgpu_winsys_bo_destroy_real(ws, old, false);
++   }
++}
++
++static void
++radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
++{
++   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
++   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
++
++   radv_amdgpu_log_bo(ws, bo, true);
++
++   if (bo->base.is_virtual) {
++      radv_amdgpu_winsys_virtual_bo_destroy(_ws, _bo);
++      return;
++   }
++
++   if (bo->cacheable) {
++      radv_amdgpu_bo_cache_push(ws, bo);
++      return;
++   }
++
++   radv_amdgpu_winsys_bo_destroy_real(ws, bo, true);
++}
++
+ static VkResult
+ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
+ {
+@@ -537,6 +740,25 @@
+    /* Just be robust for callers that might use NULL-ness for determining if things should be freed.
+     */
+    *out_bo = NULL;
++
++   uint8_t cache_bucket = 0;
++   uint64_t cache_bucket_size = 0;
++   uint32_t cache_flags_key = 0;
++   const bool cacheable = radv_amdgpu_bo_cache_classify(ws, size, alignment, initial_domain, flags, &cache_bucket,
++                                                        &cache_bucket_size, &cache_flags_key);
++   if (cacheable) {
++      struct radv_amdgpu_winsys_bo *cached = radv_amdgpu_bo_cache_pop(ws, cache_bucket, cache_flags_key);
++      if (cached) {
++         cached->priority = priority;
++         cached->flags = flags;
++         p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(cached->base.size, ws->info.gart_page_size));
++         *out_bo = (struct radeon_winsys_bo *)cached;
++         return VK_SUCCESS;
++      }
++      size = cache_bucket_size;
++      alignment =
++         (unsigned)(size >= ws->info.pte_fragment_size ? ws->info.pte_fragment_size : MIN2(size, 65536ULL));
++   }
+ 
+    bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
+    if (!bo) {
+@@ -566,7 +788,7 @@
+    bo->va_handle = va_handle;
+ 
+    request.alloc_size = size;
+-   request.phys_alignment = alignment;
++   request.phys_alignment = cacheable ? 4096u : alignment;
+ 
+    if (initial_domain & RADEON_DOMAIN_VRAM) {
+       request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
+@@ -635,6 +857,10 @@
+ 
+    r = ac_drm_bo_alloc(ws->dev, &request, &buf_handle);
+    if (r) {
++      radv_amdgpu_bo_cache_drain(ws);
++      r = ac_drm_bo_alloc(ws->dev, &request, &buf_handle);
++   }
++   if (r) {
+       fprintf(stderr, "radv/amdgpu: Failed to allocate a buffer:\n");
+       fprintf(stderr, "radv/amdgpu:    size      : %" PRIu64 " bytes\n", size);
+       fprintf(stderr, "radv/amdgpu:    alignment : %u bytes\n", alignment);
+@@ -671,6 +897,9 @@
+    bo->cpu_map = NULL;
+    bo->base.obj_id = (uintptr_t)(buf_handle.abo);
+    bo->flags = flags;
++   bo->cacheable = cacheable;
++   bo->cache_bucket = cache_bucket;
++   bo->cache_flags_key = cache_flags_key;
+ 
+    if (initial_domain & RADEON_DOMAIN_VRAM) {
+       /* Buffers allocated in VRAM with the NO_CPU_ACCESS flag
+@@ -714,15 +943,18 @@
+ {
+    struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+ 
+-   /* Safeguard for the Quantic Dream layer skipping unmaps. */
+-   if (bo->cpu_map && !use_fixed_addr)
+-      return bo->cpu_map;
++   /* Safeguard for the Quantic Dream layer skipping unmaps, and fast-path for cached BOs. */
++   if (bo->cpu_map) {
++      if (!use_fixed_addr)
++         return bo->cpu_map;
++      radv_amdgpu_winsys_bo_unmap(_ws, _bo, false);
++   }
+ 
+    assert(!bo->cpu_map);
+ 
+-#if HAVE_AMDGPU_VIRTIO
++#if HAVE_AMDGPU_VIRTIO || defined(__APPLE__)
+    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+-   if (ws->info.is_virtio) {
++   if (RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws)) {
+       /* We can't use DRM_AMDGPU_GEM_MMAP directly on virtio. Instead use bo_cpu_map since
+        * the virtio version will map the buffer at the given address (if not NULL).
+        */
+@@ -765,17 +997,23 @@
+       return;
+ 
+    assert(bo->cpu_map);
++#ifdef __APPLE__
++   (void)replace;
++   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
++   ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
++#else
+    if (replace) {
+       (void)mmap(bo->cpu_map, bo->base.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    } else {
+ #if HAVE_AMDGPU_VIRTIO
+       struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+-      if (ws->info.is_virtio)
++      if (RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws))
+          ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
+       else
+ #endif
+          munmap(bo->cpu_map, bo->base.size);
+    }
++#endif
+    bo->cpu_map = NULL;
+ }
+ 
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -6,7 +6,7 @@
+  */
+ 
+ #include <assert.h>
+-#include <libsync.h>
++#include "util/libsync.h"
+ #include <pthread.h>
+ #include <stdlib.h>
+ #include "drm-uapi/amdgpu_drm.h"
+@@ -81,6 +81,13 @@
+ 
+    /* The header dword of the last CP DMA packet in the command buffer. */
+    uint32_t *last_cp_dma_header;
++
++   /* Host scratch buffer emitted into after an IB alloc/map failure when min_size
++    * exceeds the current IB (MIT, adapted from ekremx25/9070XT-9060XT-Hackintosh-macOS). */
++   uint32_t *err_buf;
++   size_t err_dw;
++   uint32_t *err_saved_buf;
++   uint32_t err_saved_max_dw;
+ };
+ 
+ struct radv_winsys_sem_counts {
+@@ -103,6 +110,42 @@
+    cs->buf[cs->cdw++] = value;
+ }
+ 
++/* Temporary submit-path profiling (RDNA4_SUBMIT_PROF=1). Zero-cost when off. */
++static struct {
++   uint64_t submits, ibs, bo_list_ns, build_ns, transport_ns, total_ns;
++   uint64_t add_buffer_calls, grow_calls, finalize_calls, get_bo_list_ns;
++} radv_cs_prof;
++
++static bool
++radv_cs_prof_on(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *env = getenv("RDNA4_SUBMIT_PROF");
++      cached = (env && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
++   }
++   return cached != 0;
++}
++
++static void radv_cs_prof_dump(void) __attribute__((destructor));
++static void
++radv_cs_prof_dump(void)
++{
++   if (!radv_cs_prof_on())
++      return;
++   fprintf(stderr,
++           "[radv-amdgpu-cs] submits=%llu ibs=%llu\n"
++           "  cs_submit: total=%.3f ms (avg %.1f ns/submit) get_bo_list=%.3f ms "
++           "build_chunks=%.3f ms transport=%.3f ms\n"
++           "  emission: add_buffer_calls=%llu grow_calls=%llu finalize_calls=%llu\n",
++           (unsigned long long)radv_cs_prof.submits, (unsigned long long)radv_cs_prof.ibs,
++           (double)radv_cs_prof.total_ns / 1e6,
++           radv_cs_prof.submits ? (double)radv_cs_prof.total_ns / (double)radv_cs_prof.submits : 0.0,
++           (double)radv_cs_prof.get_bo_list_ns / 1e6, (double)radv_cs_prof.build_ns / 1e6,
++           (double)radv_cs_prof.transport_ns / 1e6, (unsigned long long)radv_cs_prof.add_buffer_calls,
++           (unsigned long long)radv_cs_prof.grow_calls, (unsigned long long)radv_cs_prof.finalize_calls);
++}
++
+ static uint32_t radv_amdgpu_ctx_queue_syncobj(struct radv_amdgpu_ctx *ctx, unsigned ip, unsigned ring);
+ 
+ static inline struct radv_amdgpu_cs *
+@@ -190,6 +233,7 @@
+ 
+    free(cs->ib_buffers);
+    free(cs->handles);
++   free(cs->err_buf);
+    free(cs);
+ }
+ 
+@@ -281,7 +325,8 @@
+ {
+    const uint32_t ib_alignment = ws->info.ip[ip_type].ib_alignment;
+    assert(util_is_power_of_two_nonzero(ib_alignment));
+-   return align(20 * 1024 * 4, ib_alignment);
++   const unsigned base_bytes = (ip_type == AMD_IP_GFX) ? (64 * 1024 * 4) : (20 * 1024 * 4);
++   return align(base_bytes, ib_alignment);
+ }
+ 
+ static struct ac_cmdbuf *
+@@ -400,18 +445,46 @@
+    struct radv_amdgpu_ib *ib = &cs->ib_buffers[--cs->num_ib_buffers];
+    assert(ib->bo);
+    cs->ib_buffer = ib->bo;
++}
++
++static void
++radv_amdgpu_cs_error_space(struct radv_amdgpu_cs *cs, size_t min_size)
++{
++   cs->base.cdw = 0;
++   if (min_size <= cs->base.max_dw)
++      return;
++
++   const size_t dw = min_size + 16;
++   if (dw > cs->err_dw) {
++      uint32_t *buf = realloc(cs->err_buf, dw * sizeof(uint32_t));
++      if (!buf)
++         return;
++      cs->err_buf = buf;
++      cs->err_dw = dw;
++   }
++   if (!cs->err_saved_buf) {
++      cs->err_saved_buf = cs->base.buf;
++      cs->err_saved_max_dw = cs->base.max_dw;
++   }
++   cs->base.buf = cs->err_buf;
++   cs->base.max_dw = cs->err_dw - 4;
+ }
+ 
+ static void
+ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
+ {
+    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
++
++   if (radv_cs_prof_on())
++      radv_cs_prof.grow_calls++;
+ 
+    if (cs->status != VK_SUCCESS) {
+-      cs->base.cdw = 0;
++      radv_amdgpu_cs_error_space(cs, min_size);
+       return;
+    }
+ 
++   uint8_t *const prev_ib_mapped = cs->ib_mapped;
++
+    const uint32_t ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
+ 
+    cs->ws->base.cs_finalize(_cs);
+@@ -423,20 +496,22 @@
+    VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
+ 
+    if (result != VK_SUCCESS) {
+-      cs->base.cdw = 0;
+       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       radv_amdgpu_restore_last_ib(cs);
++      cs->ib_mapped = prev_ib_mapped;
++      radv_amdgpu_cs_error_space(cs, min_size);
+       return;
+    }
+ 
+    cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
+    if (!cs->ib_mapped) {
+       cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+-      cs->base.cdw = 0;
+ 
+       /* VK_ERROR_MEMORY_MAP_FAILED is not valid for vkEndCommandBuffer. */
+       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       radv_amdgpu_restore_last_ib(cs);
++      cs->ib_mapped = prev_ib_mapped;
++      radv_amdgpu_cs_error_space(cs, min_size);
+       return;
+    }
+ 
+@@ -507,6 +582,9 @@
+ {
+    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
+ 
++   if (radv_cs_prof_on())
++      radv_cs_prof.finalize_calls++;
++
+    assert(cs->base.cdw <= cs->base.reserved_dw);
+ 
+    if (cs->chain_ib) {
+@@ -544,6 +622,12 @@
+    cs->base.reserved_dw = 0;
+    cs->status = VK_SUCCESS;
+    cs->last_cp_dma_header = NULL;
++
++   if (cs->err_saved_buf) {
++      cs->base.buf = cs->err_saved_buf;
++      cs->base.max_dw = cs->err_saved_max_dw;
++      cs->err_saved_buf = NULL;
++   }
+ 
+    for (unsigned i = 0; i < cs->num_buffers; ++i) {
+       unsigned hash = cs->handles[i].bo_handle & (ARRAY_SIZE(cs->buffer_hash_table) - 1);
+@@ -676,11 +760,20 @@
+ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+ {
+    struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
++#ifdef __APPLE__
++   /* RDNA4Core permanently pins and VM-maps every BO at creation/VA_OP time,
++    * and ac_apple_iokit.c discards AMDGPU_CHUNK_ID_BO_HANDLES completely. */
++   if (!cs->ws->debug_all_bos)
++      return;
++#endif
+    struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+ 
+    if (cs->status != VK_SUCCESS)
+       return;
+ 
++   if (radv_cs_prof_on())
++      radv_cs_prof.add_buffer_calls++;
++
+    if (bo->base.is_virtual)
+       return;
+ 
+@@ -946,15 +1039,18 @@
+                         struct ac_cmdbuf **initial_preamble_array, unsigned num_initial_preambles,
+                         struct ac_cmdbuf **continue_preamble_array, unsigned num_continue_preambles,
+                         struct ac_cmdbuf **postamble_array, unsigned num_postambles, unsigned *rnum_handles,
+-                        struct drm_amdgpu_bo_list_entry **rhandles)
++                        struct drm_amdgpu_bo_list_entry **rhandles, bool *rhandles_owned)
+ {
+    struct drm_amdgpu_bo_list_entry *handles = NULL;
+    unsigned num_handles = 0;
++
++   *rhandles_owned = false;
+ 
+    if (ws->debug_all_bos) {
+       handles = malloc(sizeof(handles[0]) * ws->global_bo_list.count);
+       if (!handles)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
++      *rhandles_owned = true;
+ 
+       num_handles = radv_amdgpu_copy_global_bo_list(ws, handles);
+    } else if (count == 1 && !num_initial_preambles && !num_continue_preambles && !num_postambles &&
+@@ -963,12 +1059,11 @@
+       if (cs->num_buffers == 0)
+          return VK_SUCCESS;
+ 
+-      handles = malloc(sizeof(handles[0]) * cs->num_buffers);
+-      if (!handles)
+-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+-
+-      memcpy(handles, cs->handles, sizeof(handles[0]) * cs->num_buffers);
+-      num_handles = cs->num_buffers;
++      /* Single CS with no list merging: borrow its handle array directly and
++       * skip the per-submit malloc + memcpy (the array outlives submission). */
++      *rhandles = cs->handles;
++      *rnum_handles = cs->num_buffers;
++      return VK_SUCCESS;
+    } else {
+       unsigned total_buffer_count = ws->global_bo_list.count;
+       total_buffer_count += radv_amdgpu_count_cs_array_bo(cs_array, count);
+@@ -982,6 +1077,7 @@
+       handles = malloc(sizeof(handles[0]) * total_buffer_count);
+       if (!handles)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
++      *rhandles_owned = true;
+ 
+       num_handles = radv_amdgpu_copy_global_bo_list(ws, handles);
+       num_handles = radv_amdgpu_add_cs_array_to_bo_list(cs_array, count, handles, num_handles);
+@@ -1047,15 +1143,30 @@
+ 
+    struct drm_amdgpu_bo_list_entry *handles = NULL;
+    unsigned num_handles = 0;
++   bool handles_owned = false;
++   bool bo_list_locked = false;
+ 
+-   u_rwlock_rdlock(&ws->global_bo_list.lock);
++   const bool cs_prof = radv_cs_prof_on();
++   if (cs_prof)
++      radv_cs_prof.ibs += num_ibs;
+ 
+-   result = radv_amdgpu_get_bo_list(ws, &cs_array[0], cs_count, initial_preamble_cs, initial_preamble_count,
+-                                    continue_preamble_cs, continue_preamble_count, postamble_cs, postamble_count,
+-                                    &num_handles, &handles);
+-   if (result != VK_SUCCESS)
+-      goto fail;
++#ifdef __APPLE__
++   if (ws->debug_all_bos)
++#endif
++   {
++      u_rwlock_rdlock(&ws->global_bo_list.lock);
++      bo_list_locked = true;
+ 
++      const uint64_t prof_bl0 = cs_prof ? os_time_get_nano() : 0;
++      result = radv_amdgpu_get_bo_list(ws, &cs_array[0], cs_count, initial_preamble_cs, initial_preamble_count,
++                                       continue_preamble_cs, continue_preamble_count, postamble_cs, postamble_count,
++                                       &num_handles, &handles, &handles_owned);
++      if (cs_prof)
++         radv_cs_prof.get_bo_list_ns += os_time_get_nano() - prof_bl0;
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
+    /* Configure the CS request. */
+    const uint32_t *max_ib_per_ip = ws->info.max_submitted_ibs;
+    struct radv_amdgpu_cs_request request = {
+@@ -1178,8 +1289,10 @@
+    radv_assign_last_submit(ctx, &request);
+ 
+ fail:
+-   free(handles);
+-   u_rwlock_rdunlock(&ws->global_bo_list.lock);
++   if (handles_owned)
++      free(handles);
++   if (bo_list_locked)
++      u_rwlock_rdunlock(&ws->global_bo_list.lock);
+    STACK_ARRAY_FINISH(ibs);
+    return result;
+ }
+@@ -1678,14 +1791,14 @@
+    return 0;
+ }
+ 
+-static void *
+-radv_amdgpu_cs_alloc_syncobj_chunk(struct radv_winsys_sem_counts *counts, uint32_t queue_syncobj,
+-                                   struct drm_amdgpu_cs_chunk *chunk, int chunk_id)
++/* Fill a SYNCOBJ chunk into caller-provided scratch storage (no heap traffic on
++ * the hot submission path; the caller sizes the storage from the same counts). */
++static void
++radv_amdgpu_cs_fill_syncobj_chunk(struct radv_winsys_sem_counts *counts, uint32_t queue_syncobj,
++                                  struct drm_amdgpu_cs_chunk *chunk, int chunk_id,
++                                  struct drm_amdgpu_cs_chunk_sem *syncobj)
+ {
+    unsigned count = counts->syncobj_count + (queue_syncobj ? 1 : 0);
+-   struct drm_amdgpu_cs_chunk_sem *syncobj = malloc(sizeof(struct drm_amdgpu_cs_chunk_sem) * count);
+-   if (!syncobj)
+-      return NULL;
+ 
+    for (unsigned i = 0; i < counts->syncobj_count; i++) {
+       struct drm_amdgpu_cs_chunk_sem *sem = &syncobj[i];
+@@ -1698,17 +1811,14 @@
+    chunk->chunk_id = chunk_id;
+    chunk->length_dw = sizeof(struct drm_amdgpu_cs_chunk_sem) / 4 * count;
+    chunk->chunk_data = (uint64_t)(uintptr_t)syncobj;
+-   return syncobj;
+ }
+ 
+-static void *
+-radv_amdgpu_cs_alloc_timeline_syncobj_chunk(struct radv_winsys_sem_counts *counts, uint32_t queue_syncobj,
+-                                            struct drm_amdgpu_cs_chunk *chunk, int chunk_id)
++static void
++radv_amdgpu_cs_fill_timeline_syncobj_chunk(struct radv_winsys_sem_counts *counts, uint32_t queue_syncobj,
++                                           struct drm_amdgpu_cs_chunk *chunk, int chunk_id,
++                                           struct drm_amdgpu_cs_chunk_syncobj *syncobj)
+ {
+    uint32_t count = counts->syncobj_count + counts->timeline_syncobj_count + (queue_syncobj ? 1 : 0);
+-   struct drm_amdgpu_cs_chunk_syncobj *syncobj = malloc(sizeof(struct drm_amdgpu_cs_chunk_syncobj) * count);
+-   if (!syncobj)
+-      return NULL;
+ 
+    for (unsigned i = 0; i < counts->syncobj_count; i++) {
+       struct drm_amdgpu_cs_chunk_syncobj *sem = &syncobj[i];
+@@ -1733,7 +1843,6 @@
+    chunk->chunk_id = chunk_id;
+    chunk->length_dw = sizeof(struct drm_amdgpu_cs_chunk_syncobj) / 4 * count;
+    chunk->chunk_data = (uint64_t)(uintptr_t)syncobj;
+-   return syncobj;
+ }
+ 
+ static bool
+@@ -1750,30 +1859,37 @@
+ {
+    int r;
+    int num_chunks;
+-   int size;
+-   struct drm_amdgpu_cs_chunk *chunks;
+-   struct drm_amdgpu_cs_chunk_data *chunk_data;
+    struct drm_amdgpu_bo_list_in bo_list_in;
+-   void *wait_syncobj = NULL, *signal_syncobj = NULL;
+    int i;
+    VkResult result = VK_SUCCESS;
+    bool has_user_fence = radv_amdgpu_cs_has_user_fence(request);
+    uint32_t queue_syncobj = radv_amdgpu_ctx_queue_syncobj(ctx, request->ip_type, request->ring);
+    bool *queue_syncobj_wait = &ctx->queue_syncobj_wait[request->ip_type][request->ring];
++   const bool prof = radv_cs_prof_on();
++   const uint64_t prof_t0 = prof ? os_time_get_nano() : 0;
++   uint64_t prof_transport_ns = 0;
++   if (prof)
++      radv_cs_prof.submits++;
+ 
+    if (!queue_syncobj)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   size = request->number_of_ibs + 1 + (has_user_fence ? 1 : 0) + 1 /* bo list */ + 3;
++   /* Submission scratch storage: the common case (<= 8 entries) stays on the
++    * stack, avoiding 4 malloc/free pairs per submit on the hot path. Larger
++    * gang submissions fall back to the heap through STACK_ARRAY. */
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk, chunks,
++               request->number_of_ibs + 1 + (has_user_fence ? 1 : 0) + 1 /* bo list */ + 3);
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk_data, chunk_data, request->number_of_ibs + (has_user_fence ? 1 : 0));
++   const unsigned max_sync_entries =
++      MAX2(sem_info->wait.syncobj_count + sem_info->wait.timeline_syncobj_count,
++           sem_info->signal.syncobj_count + sem_info->signal.timeline_syncobj_count) +
++      1 /* queue syncobj */;
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk_syncobj, tl_wait_mem, max_sync_entries);
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk_syncobj, tl_signal_mem, max_sync_entries);
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk_sem, sem_wait_mem, max_sync_entries);
++   STACK_ARRAY(struct drm_amdgpu_cs_chunk_sem, sem_signal_mem, max_sync_entries);
+ 
+-   chunks = malloc(sizeof(chunks[0]) * size);
+-   if (!chunks)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-
+-   size = request->number_of_ibs + (has_user_fence ? 1 : 0);
+-
+-   chunk_data = malloc(sizeof(chunk_data[0]) * size);
+-   if (!chunk_data) {
++   if (!chunks || !chunk_data || !tl_wait_mem || !tl_signal_mem || !sem_wait_mem || !sem_signal_mem) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto error_out;
+    }
+@@ -1821,16 +1937,12 @@
+       uint32_t queue_wait_syncobj = *queue_syncobj_wait ? queue_syncobj : 0;
+ 
+       if (ctx->ws->info.has_timeline_syncobj) {
+-         wait_syncobj = radv_amdgpu_cs_alloc_timeline_syncobj_chunk(
+-            &sem_info->wait, queue_wait_syncobj, &chunks[num_chunks], AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT);
++         radv_amdgpu_cs_fill_timeline_syncobj_chunk(&sem_info->wait, queue_wait_syncobj, &chunks[num_chunks],
++                                                    AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, tl_wait_mem);
+       } else {
+-         wait_syncobj = radv_amdgpu_cs_alloc_syncobj_chunk(&sem_info->wait, queue_wait_syncobj, &chunks[num_chunks],
+-                                                           AMDGPU_CHUNK_ID_SYNCOBJ_IN);
++         radv_amdgpu_cs_fill_syncobj_chunk(&sem_info->wait, queue_wait_syncobj, &chunks[num_chunks],
++                                           AMDGPU_CHUNK_ID_SYNCOBJ_IN, sem_wait_mem);
+       }
+-      if (!wait_syncobj) {
+-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+-         goto error_out;
+-      }
+       num_chunks++;
+ 
+       sem_info->cs_emit_wait = false;
+@@ -1839,29 +1951,30 @@
+ 
+    if (sem_info->cs_emit_signal) {
+       if (ctx->ws->info.has_timeline_syncobj) {
+-         signal_syncobj = radv_amdgpu_cs_alloc_timeline_syncobj_chunk(
+-            &sem_info->signal, queue_syncobj, &chunks[num_chunks], AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL);
++         radv_amdgpu_cs_fill_timeline_syncobj_chunk(&sem_info->signal, queue_syncobj, &chunks[num_chunks],
++                                                    AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, tl_signal_mem);
+       } else {
+-         signal_syncobj = radv_amdgpu_cs_alloc_syncobj_chunk(&sem_info->signal, queue_syncobj, &chunks[num_chunks],
+-                                                             AMDGPU_CHUNK_ID_SYNCOBJ_OUT);
++         radv_amdgpu_cs_fill_syncobj_chunk(&sem_info->signal, queue_syncobj, &chunks[num_chunks],
++                                           AMDGPU_CHUNK_ID_SYNCOBJ_OUT, sem_signal_mem);
+       }
+-      if (!signal_syncobj) {
+-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+-         goto error_out;
+-      }
+       num_chunks++;
+    }
+ 
+-   bo_list_in.operation = ~0;
+-   bo_list_in.list_handle = ~0;
+-   bo_list_in.bo_number = request->num_handles;
+-   bo_list_in.bo_info_size = sizeof(struct drm_amdgpu_bo_list_entry);
+-   bo_list_in.bo_info_ptr = (uint64_t)(uintptr_t)request->handles;
++#ifdef __APPLE__
++   if (request->num_handles > 0)
++#endif
++   {
++      bo_list_in.operation = ~0;
++      bo_list_in.list_handle = ~0;
++      bo_list_in.bo_number = request->num_handles;
++      bo_list_in.bo_info_size = sizeof(struct drm_amdgpu_bo_list_entry);
++      bo_list_in.bo_info_ptr = (uint64_t)(uintptr_t)request->handles;
+ 
+-   chunks[num_chunks].chunk_id = AMDGPU_CHUNK_ID_BO_HANDLES;
+-   chunks[num_chunks].length_dw = sizeof(struct drm_amdgpu_bo_list_in) / 4;
+-   chunks[num_chunks].chunk_data = (uintptr_t)&bo_list_in;
+-   num_chunks++;
++      chunks[num_chunks].chunk_id = AMDGPU_CHUNK_ID_BO_HANDLES;
++      chunks[num_chunks].length_dw = sizeof(struct drm_amdgpu_bo_list_in) / 4;
++      chunks[num_chunks].chunk_data = (uintptr_t)&bo_list_in;
++      num_chunks++;
++   }
+ 
+    /* The kernel returns -ENOMEM with many parallel processes using GDS such as test suites quite
+     * often, but it eventually succeeds after enough attempts. This happens frequently with dEQP
+@@ -1875,9 +1988,15 @@
+       if (r == -ENOMEM)
+          os_time_sleep(1000);
+ 
++      const uint64_t prof_tr0 = prof ? os_time_get_nano() : 0;
+       r = ac_drm_cs_submit_raw2(ctx->ws->dev, ctx->ctx_handle, 0, num_chunks, chunks, &request->seq_no);
++      if (prof)
++         prof_transport_ns += os_time_get_nano() - prof_tr0;
+    } while (r == -ENOMEM && os_time_get_nano() < abs_timeout_ns);
+ 
++   if (prof)
++      radv_cs_prof.build_ns += os_time_get_nano() - prof_t0 - prof_transport_ns;
++
+    if (r) {
+       if (r == -ENOMEM) {
+          fprintf(stderr, "radv/amdgpu: Not enough memory for command submission.\n");
+@@ -1904,10 +2023,16 @@
+    }
+ 
+ error_out:
+-   free(chunks);
+-   free(chunk_data);
+-   free(wait_syncobj);
+-   free(signal_syncobj);
++   if (prof) {
++      radv_cs_prof.total_ns += os_time_get_nano() - prof_t0;
++      radv_cs_prof.transport_ns += prof_transport_ns;
++   }
++   STACK_ARRAY_FINISH(chunks);
++   STACK_ARRAY_FINISH(chunk_data);
++   STACK_ARRAY_FINISH(tl_wait_mem);
++   STACK_ARRAY_FINISH(tl_signal_mem);
++   STACK_ARRAY_FINISH(sem_wait_mem);
++   STACK_ARRAY_FINISH(sem_signal_mem);
+    return result;
+ }
+ 
+--- a/src/amd/vulkan/meta/radv_meta_resolve_fs.c
++++ b/src/amd/vulkan/meta/radv_meta_resolve_fs.c
+@@ -47,11 +47,14 @@
+    uint32_t samples;
+    VkImageAspectFlags aspects;
+    VkResolveModeFlagBits resolve_mode;
++   bool is_array;
++   bool use_a16;
+ };
+ 
+ static VkResult
+ get_gfx_resolve_pipeline(struct radv_device *device, VkFormat format, uint32_t samples, VkImageAspectFlags aspects,
+-                         VkResolveModeFlagBits resolve_mode, VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
++                         VkResolveModeFlagBits resolve_mode, bool is_array, bool use_a16, VkPipeline *pipeline_out,
++                         VkPipelineLayout *layout_out)
+ {
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radv_gfx_resolve_key key;
+@@ -66,6 +69,8 @@
+    key.samples = samples;
+    key.aspects = aspects;
+    key.resolve_mode = resolve_mode;
++   key.is_array = is_array;
++   key.use_a16 = use_a16;
+ 
+    if (aspects == VK_IMAGE_ASPECT_COLOR_BIT)
+       key.format = format;
+@@ -78,7 +83,7 @@
+ 
+    nir_shader *vs_module = radv_meta_nir_build_vs_generate_vertices(true);
+    nir_shader *fs_module = radv_meta_nir_build_resolve_fs(pdev->use_fmask, key.samples, vk_format_is_int(key.format),
+-                                                          key.aspects, key.resolve_mode);
++                                                          key.aspects, key.resolve_mode, key.is_array, key.use_a16);
+ 
+    VkGraphicsPipelineCreateInfo pipeline_create_info = {
+       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+@@ -221,17 +226,11 @@
+                        const VkImageResolve2 *region)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+    VkResult result;
+ 
+-   result = get_gfx_resolve_pipeline(device, dst_format, src_image->vk.samples, region->srcSubresource.aspectMask,
+-                                     resolve_mode, &pipeline, &layout);
+-   if (result != VK_SUCCESS) {
+-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+-      return;
+-   }
+-
+    const uint32_t num_layers = vk_image_subresource_layer_count(&src_image->vk, &region->srcSubresource);
+    assert(num_layers == vk_image_subresource_layer_count(&dst_image->vk, &region->dstSubresource));
+ 
+@@ -239,6 +238,25 @@
+    const struct VkOffset3D srcOffset = vk_image_sanitize_offset(&src_image->vk, region->srcOffset);
+    const struct VkOffset3D dstOffset = vk_image_sanitize_offset(&dst_image->vk, region->dstOffset);
+ 
++   const bool is_array = num_layers > 1;
++   const int64_t delta_x = (int64_t)srcOffset.x - (int64_t)dstOffset.x;
++   const int64_t delta_y = (int64_t)srcOffset.y - (int64_t)dstOffset.y;
++   const bool use_a16 = pdev->info.gfx_level >= GFX10 && !pdev->use_fmask &&
++                        delta_x >= INT16_MIN && delta_x <= INT16_MAX &&
++                        delta_y >= INT16_MIN && delta_y <= INT16_MAX &&
++                        (int64_t)srcOffset.x + extent.width <= INT16_MAX &&
++                        (int64_t)srcOffset.y + extent.height <= INT16_MAX &&
++                        (int64_t)dstOffset.x + extent.width <= INT16_MAX &&
++                        (int64_t)dstOffset.y + extent.height <= INT16_MAX &&
++                        num_layers <= INT16_MAX;
++
++   result = get_gfx_resolve_pipeline(device, dst_format, src_image->vk.samples, region->srcSubresource.aspectMask,
++                                     resolve_mode, is_array, use_a16, &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, result);
++      return;
++   }
++
+    VkRect2D resolve_area = {
+       .offset = {dstOffset.x, dstOffset.y},
+       .extent = {extent.width, extent.height},
+@@ -263,7 +281,7 @@
+                            .pNext = &src_iview_usage_info,
+                            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+                            .image = radv_image_to_handle(src_image),
+-                           .viewType = VK_IMAGE_VIEW_TYPE_2D,
++                           .viewType = is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+                            .format = src_format,
+                            .subresourceRange =
+                               {
+@@ -303,11 +321,14 @@
+                         },
+                         NULL);
+ 
++   const bool full_dst = dstOffset.x == 0 && dstOffset.y == 0 &&
++                         extent.width == u_minify(dst_image->vk.extent.width, region->dstSubresource.mipLevel) &&
++                         extent.height == u_minify(dst_image->vk.extent.height, region->dstSubresource.mipLevel);
+    const VkRenderingAttachmentInfo att_info = {
+       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+       .imageView = radv_image_view_to_handle(&dst_iview),
+       .imageLayout = dst_image_layout,
+-      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
++      .loadOp = full_dst ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+ 
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -538,8 +538,9 @@
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+       const VkCommandPoolCreateFlags cmd_pool_flags =
+-         (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) ?
+-         VK_COMMAND_POOL_CREATE_PROTECTED_BIT : 0;
++         ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) ?
++         VK_COMMAND_POOL_CREATE_PROTECTED_BIT : 0) |
++         VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+       for (uint32_t i = 0; i < cmd_pools_count; i++) {
+          int queue_family_index = i;
+ 
+@@ -3654,7 +3655,7 @@
+ 
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+       wsi_configure_buffer_image(chain, pCreateInfo,
+-                                 1 /* stride_align */,
++                                 params->stride_align ? params->stride_align : 1,
+                                  1 /* size_align */,
+                                  info);
+ 
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -7,6 +7,7 @@
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
++#include "vk_format.h"
+ 
+ #include "util/cnd_monotonic.h"
+ #include "util/timespec.h"
+@@ -37,6 +38,12 @@
+ {
+    *pSupported = true;
+    return VK_SUCCESS;
++}
++
++static inline bool
++wsi_metal_cpu(const struct wsi_device *wsi)
++{
++   return wsi->sw || !wsi->metal.bind_drawable_to_vkimage;
+ }
+ 
+ static const VkPresentModeKHR present_modes[] = {
+@@ -334,11 +341,41 @@
+    return vk_outarray_status(&out);
+ }
+ 
++struct wsi_metal_zc_surface;
++
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   /* Zero-copy present into drawable IOSurface pages via VK_EXT_external_memory_host */
++   VkCommandBuffer *cpu_cmds;
++   VkCommandBuffer *zc_cmds;
++   struct wsi_metal_zc_surface *zc_cur;
++};
++
++#define WSI_METAL_ZC_MAX 8
++#define WSI_METAL_ZC_MAX_BYTES (64ull << 20)
++
++struct wsi_metal_zc_surface {
++   int state; /* 0 empty, 1 ready, -1 import in progress */
++   uint32_t sid, w, h, bpr, pf;
++   uint64_t alloc;
++   void *ios; /* retained IOSurfaceRef */
++   VkDeviceMemory mem;
++   VkBuffer buf;
++   uint64_t used;
++   /* Number of images whose image->zc_cur points here.  While refs > 0 the
++   * slot is busy: its VkBuffer may be referenced by recorded copy commands
++   * and its IOSurface is still needed by wsi_metal_zc_done, so it must not be
++   * evicted.  Accessed from the acquire thread and the present worker. */
++   uint32_t refs;
+ };
+ 
++/* Cache key for remembered ZC refusals (see wsi_metal_zc_get). */
++struct wsi_metal_zc_key {
++   uint32_t sid, w, h, bpr, pf;
++   uint64_t alloc;
++};
++
+ struct wsi_metal_present_info {
+    /* Present info is ref-counted so that, if a lingering present handler is
+     * waiting to execute after the swapchain is freed, we can defer freeing it
+@@ -366,11 +403,370 @@
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+ 
++   /* zero-copy IOSurface page DMA present */
++   bool zc;
++   uint32_t zc_cmd_count;
++   uint64_t zc_frame;
++   struct wsi_metal_zc_surface zc_sh[WSI_METAL_ZC_MAX];
++   /* Keys whose IOSurface import failed; bypasses the cache so repeated
++   * refusals neither occupy cache slots nor trigger slot eviction. */
++   struct wsi_metal_zc_key zc_refused[WSI_METAL_ZC_MAX];
++   uint32_t zc_refused_next;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
++
++static void
++wsi_metal_zc_free(struct wsi_metal_swapchain *chain, struct wsi_metal_zc_surface *sh)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   if (sh->buf)
++      wsi->DestroyBuffer(chain->base.device, sh->buf, &chain->base.alloc);
++   if (sh->mem)
++      wsi->FreeMemory(chain->base.device, sh->mem, &chain->base.alloc);
++   if (sh->ios)
++      wsi_metal_iosurface_release(sh->ios);
++   memset(sh, 0, sizeof(*sh));
++}
++
++/* Drop an image's reference to its current ZC slot, if any.  The reference is
++ * held from acquire until wsi_metal_zc_done (or a re-acquire after a release
++ * without present), so it covers both recorded-unsubmitted copy commands and
++ * the async present worker. */
++static void
++wsi_metal_zc_release(struct wsi_metal_image *image)
++{
++   struct wsi_metal_zc_surface *sh = image->zc_cur;
++   if (!sh)
++      return;
++   image->zc_cur = NULL;
++   p_atomic_dec(&sh->refs);
++}
++
++static bool
++wsi_metal_zc_key_match(const struct wsi_metal_zc_key *k, uint32_t sid, uint32_t w,
++                       uint32_t h, uint32_t bpr, uint32_t pf, uint64_t alloc)
++{
++   return k->w && k->sid == sid && k->w == w && k->h == h &&
++          k->bpr == bpr && k->pf == pf && k->alloc == alloc;
++}
++
++static bool
++wsi_metal_zc_is_refused(struct wsi_metal_swapchain *chain, uint32_t sid, uint32_t w,
++                        uint32_t h, uint32_t bpr, uint32_t pf, uint64_t alloc)
++{
++   for (uint32_t i = 0; i < WSI_METAL_ZC_MAX; i++)
++      if (wsi_metal_zc_key_match(&chain->zc_refused[i], sid, w, h, bpr, pf, alloc))
++         return true;
++   return false;
++}
++
++static void
++wsi_metal_zc_refuse(struct wsi_metal_swapchain *chain, uint32_t sid, uint32_t w,
++                    uint32_t h, uint32_t bpr, uint32_t pf, uint64_t alloc)
++{
++   struct wsi_metal_zc_key *k =
++      &chain->zc_refused[chain->zc_refused_next++ % WSI_METAL_ZC_MAX];
++   k->sid = sid; k->w = w; k->h = h; k->bpr = bpr; k->pf = pf; k->alloc = alloc;
++}
++
++static bool
++wsi_metal_zc_pages(struct wsi_metal_swapchain *chain, struct wsi_metal_zc_surface *sh)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   void *base = wsi_metal_iosurface_base(sh->ios);
++   if (!base || ((uintptr_t)base & 4095) || sh->alloc > WSI_METAL_ZC_MAX_BYTES)
++      return false;
++
++   const VkExternalMemoryBufferCreateInfo ext = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++   };
++   const VkBufferCreateInfo bi = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .pNext = &ext,
++      .size = sh->alloc,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   if (wsi->CreateBuffer(chain->base.device, &bi, &chain->base.alloc, &sh->buf) != VK_SUCCESS) {
++      sh->buf = VK_NULL_HANDLE;
++      return false;
++   }
++   VkMemoryRequirements req;
++   wsi->GetBufferMemoryRequirements(chain->base.device, sh->buf, &req);
++   int type = -1;
++   for (uint32_t i = 0; i < wsi->memory_props.memoryTypeCount; i++) {
++      const VkMemoryPropertyFlags f = wsi->memory_props.memoryTypes[i].propertyFlags;
++      if ((req.memoryTypeBits & (1u << i)) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++          !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
++         type = (int)i;
++         if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
++            break;
++      }
++   }
++   const VkImportMemoryHostPointerInfoEXT imp = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      .pHostPointer = base,
++   };
++   const VkMemoryAllocateInfo ma = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &imp,
++      .allocationSize = sh->alloc,
++      .memoryTypeIndex = (uint32_t)type,
++   };
++   VkResult r = type < 0 ? VK_ERROR_FEATURE_NOT_PRESENT :
++      wsi->AllocateMemory(chain->base.device, &ma, &chain->base.alloc, &sh->mem);
++   if (r != VK_SUCCESS) {
++      sh->mem = VK_NULL_HANDLE;
++      wsi->DestroyBuffer(chain->base.device, sh->buf, &chain->base.alloc);
++      sh->buf = VK_NULL_HANDLE;
++      return false;
++   }
++   if (wsi->BindBufferMemory(chain->base.device, sh->buf, sh->mem, 0) != VK_SUCCESS) {
++      wsi->DestroyBuffer(chain->base.device, sh->buf, &chain->base.alloc);
++      sh->buf = VK_NULL_HANDLE;
++      wsi->FreeMemory(chain->base.device, sh->mem, &chain->base.alloc);
++      sh->mem = VK_NULL_HANDLE;
++      return false;
++   }
++   sh->state = 1;
++   return true;
++}
++
++static struct wsi_metal_zc_surface *
++wsi_metal_zc_get(struct wsi_metal_swapchain *chain, void *ios, uint32_t sid,
++                 uint32_t w, uint32_t h, uint32_t bpr, uint32_t pf, uint64_t alloc)
++{
++   struct wsi_metal_zc_surface *free_ = NULL, *lru = NULL;
++   for (uint32_t i = 0; i < WSI_METAL_ZC_MAX; i++) {
++      struct wsi_metal_zc_surface *sh = &chain->zc_sh[i];
++      if (sh->state != 0 && sh->sid == sid && sh->w == w && sh->h == h &&
++          sh->bpr == bpr && sh->pf == pf && sh->alloc == alloc) {
++         sh->used = chain->zc_frame;
++         return sh->state == 1 ? sh : NULL;
++      }
++      if (sh->state == 0 && !free_)
++         free_ = sh;
++      /* Never evict a busy slot: an acquired-but-not-yet-presented image may
++      * have recorded copy commands referencing sh->buf, and its pending
++      * wsi_metal_zc_done still needs sh->ios.  refs == 0 means every recorded
++      * copy has executed (the present fence was waited) and no worker touches
++      * the slot, so it is safe to destroy without a blit_drain. */
++      if (sh->state != 0 && !p_atomic_read(&sh->refs) &&
++          (!lru || sh->used < lru->used))
++         lru = sh;
++   }
++   /* A key whose import failed before is remembered outside the cache so
++   * repeated refusals neither occupy slots nor trigger evictions. */
++   if (wsi_metal_zc_is_refused(chain, sid, w, h, bpr, pf, alloc))
++      return NULL;
++   if (!free_) {
++      /* All slots are busy: miss the cache and fall back to the non-ZC path
++      * instead of stalling the acquire thread or freeing a live slot. */
++      if (!lru)
++         return NULL;
++      wsi_metal_zc_free(chain, lru);
++      free_ = lru;
++   }
++   struct wsi_metal_zc_surface *sh = free_;
++   sh->state = -1;
++   sh->sid = sid; sh->w = w; sh->h = h; sh->bpr = bpr; sh->pf = pf; sh->alloc = alloc;
++   sh->used = chain->zc_frame;
++   sh->ios = ios;
++   wsi_metal_iosurface_retain(ios);
++
++   if (wsi_metal_zc_pages(chain, sh))
++      return sh;
++   /* Import failed: remember the key in the refusal ring and drop the slot so
++   * refusals do not consume cache space. */
++   wsi_metal_zc_refuse(chain, sid, w, h, bpr, pf, alloc);
++   wsi_metal_zc_free(chain, sh);
++   return NULL;
++}
++
++static bool
++wsi_metal_zc_record(struct wsi_metal_swapchain *chain, struct wsi_metal_image *image,
++                    struct wsi_metal_zc_surface *sh)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   for (uint32_t q = 0; q < chain->zc_cmd_count; q++) {
++      if (!chain->base.cmd_pools[q])
++         continue;
++      /* Cycle the command buffer instead of re-recording it: the WSI command
++      * pools are created without VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
++      * (see wsi_common.c wsi_swapchain_init), so vkBeginCommandBuffer on a
++      * previously recorded buffer would violate
++      * VUID-vkBeginCommandBuffer-commandBuffer-00050.  Freeing and allocating
++      * a fresh buffer keeps every recording buffer in the initial state, the
++      * same pattern as wsi_cmd_blit_image_to_image.  The previous buffer is
++      * not pending here: its fence was waited by wsi_metal_zc_done before the
++      * image could be re-acquired. */
++      if (image->zc_cmds[q]) {
++         wsi->FreeCommandBuffers(chain->base.device, chain->base.cmd_pools[q],
++                                 1, &image->zc_cmds[q]);
++         image->zc_cmds[q] = VK_NULL_HANDLE;
++      }
++      const VkCommandBufferAllocateInfo ai = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++         .commandPool = chain->base.cmd_pools[q],
++         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++         .commandBufferCount = 1,
++      };
++      if (wsi->AllocateCommandBuffers(chain->base.device, &ai, &image->zc_cmds[q]) != VK_SUCCESS)
++         return false;
++      VkCommandBuffer cmd = image->zc_cmds[q];
++      const VkCommandBufferBeginInfo begin_info = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++      };
++      if (wsi->BeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS)
++         return false;
++      VkImageMemoryBarrier ib = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++         .srcAccessMask = 0,
++         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++         .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .image = image->base.image,
++         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++      };
++      wsi->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                              0, 0, NULL, 0, NULL, 1, &ib);
++      const VkBufferImageCopy region = {
++         .bufferOffset = 0,
++         .bufferRowLength = sh->bpr / 4,
++         .bufferImageHeight = 0,
++         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++         .imageOffset = { 0, 0, 0 },
++         .imageExtent = { chain->extent.width, chain->extent.height, 1 },
++      };
++      wsi->CmdCopyImageToBuffer(cmd, image->base.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                sh->buf, 1, &region);
++      ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++      ib.dstAccessMask = 0;
++      ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++      ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++      const VkBufferMemoryBarrier bb = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++         .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
++         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .buffer = sh->buf,
++         .offset = 0,
++         .size = VK_WHOLE_SIZE,
++      };
++      wsi->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                              0, 0, NULL, 1, &bb, 1, &ib);
++      if (wsi->EndCommandBuffer(cmd) != VK_SUCCESS)
++         return false;
++   }
++   return true;
++}
++
++static void
++wsi_metal_zc_prepare(struct wsi_metal_swapchain *chain, struct wsi_metal_image *image)
++{
++   /* Drop any stale reference (e.g. acquired and released without present). */
++   wsi_metal_zc_release(image);
++   if (!chain->zc)
++      return;
++   image->base.blit.cmd_buffers = image->cpu_cmds;
++   if (!image->drawable)
++      return;
++   chain->zc_frame++;
++   void *ios = NULL;
++   uint32_t sid, w, h, bpr, pf, planes;
++   uint64_t alloc;
++   if (!wsi_metal_drawable_iosurface(image->drawable, &ios, &sid, &w, &h, &bpr, &pf, &alloc, &planes))
++      return;
++   const uint64_t ialloc = (alloc + 4095) & ~4095ull;
++   if (planes > 1 || w != chain->extent.width || h != chain->extent.height ||
++       bpr < (uint64_t)w * 4 || (bpr & 3) || (uint64_t)bpr * h > ialloc || ialloc > WSI_METAL_ZC_MAX_BYTES)
++      return;
++   struct wsi_metal_zc_surface *sh = wsi_metal_zc_get(chain, ios, sid, w, h, bpr, pf, ialloc);
++   if (!sh || !wsi_metal_zc_record(chain, image, sh))
++      return;
++   image->zc_cur = sh;
++   p_atomic_inc(&sh->refs);
++   image->base.blit.cmd_buffers = image->zc_cmds;
++}
++
++static void
++wsi_metal_zc_done(void *chain_ptr, uint64_t image_index)
++{
++   struct wsi_metal_swapchain *chain = chain_ptr;
++   struct wsi_metal_image *image = &chain->images[image_index];
++   VkFence f = chain->base.fences[image_index];
++   chain->base.wsi->WaitForFences(chain->base.device, 1, &f, true, ~0ull);
++   if (image->zc_cur) {
++      wsi_metal_iosurface_bump(image->zc_cur->ios);
++      wsi_metal_zc_release(image);
++   }
++}
+ 
++static void
++wsi_metal_zc_setup(struct wsi_metal_swapchain *chain)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   const char *e = getenv("MESA_WSI_METAL_ZC");
++   if ((e && e[0] == '0') || wsi->sw || !chain->blit_context ||
++       wsi_metal_layer_blit_mode(chain->blit_context) != 0 ||
++       vk_format_get_blocksize(chain->vk_format) != 4)
++      return;
++   chain->zc_cmd_count = chain->base.blit.queue != NULL ? 1 : wsi->queue_family_count;
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      struct wsi_metal_image *image = &chain->images[i];
++      image->cpu_cmds = image->base.blit.cmd_buffers;
++      image->zc_cmds = vk_zalloc(&chain->base.alloc, sizeof(VkCommandBuffer) * chain->zc_cmd_count, 8,
++                                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!image->zc_cmds)
++         return;
++      for (uint32_t q = 0; q < chain->zc_cmd_count; q++) {
++         if (!chain->base.cmd_pools[q])
++            continue;
++         const VkCommandBufferAllocateInfo ai = {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++            .commandPool = chain->base.cmd_pools[q],
++            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++            .commandBufferCount = 1,
++         };
++         if (wsi->AllocateCommandBuffers(chain->base.device, &ai, &image->zc_cmds[q]) != VK_SUCCESS)
++            return;
++      }
++   }
++   chain->zc = true;
++}
++
++static void
++wsi_metal_zc_teardown(struct wsi_metal_swapchain *chain)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   for (uint32_t i = 0; i < WSI_METAL_ZC_MAX; i++)
++      if (chain->zc_sh[i].state != 0)
++         wsi_metal_zc_free(chain, &chain->zc_sh[i]);
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      struct wsi_metal_image *image = &chain->images[i];
++      image->zc_cur = NULL; /* slots are freed unconditionally above */
++      if (image->cpu_cmds)
++         image->base.blit.cmd_buffers = image->cpu_cmds;
++      if (image->zc_cmds) {
++         for (uint32_t q = 0; q < chain->zc_cmd_count; q++)
++            if (image->zc_cmds[q])
++               wsi->FreeCommandBuffers(chain->base.device, chain->base.cmd_pools[q], 1, &image->zc_cmds[q]);
++         vk_free(&chain->base.alloc, image->zc_cmds);
++         image->zc_cmds = NULL;
++      }
++   }
++   chain->zc = false;
++}
++
+ static struct wsi_metal_present_info *
+ wsi_metal_create_present_info()
+ {
+@@ -440,7 +836,7 @@
+                             struct wsi_image *image)
+ {
+    /* Should only be called from non-software backends */
+-   assert(!chain->wsi->sw);
++   assert(!wsi_metal_cpu(chain->wsi));
+    
+    const struct wsi_device *wsi = chain->wsi;
+    const struct wsi_metal_swapchain *metal_chain =
+@@ -608,9 +1004,12 @@
+       if (drawable) {
+          uint32_t i = (chain->current_image_index++) % chain->base.image_count;
+          struct wsi_metal_image *image = &chain->images[i];
++         if (chain->blit_context)
++            wsi_metal_layer_blit_wait_image(chain->blit_context, i);
+          *image_index = i;
+          image->drawable = drawable;
+-         if (!wsi_chain->wsi->sw) {
++         wsi_metal_zc_prepare(chain, image);
++         if (!wsi_metal_cpu(wsi_chain->wsi)) {
+             chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
+                                                             image->drawable);
+             /* Since present images will only be backed by MTLTextures after acquisition,
+@@ -641,7 +1040,7 @@
+    for (uint32_t idx = 0; idx < count; idx++) {
+       struct wsi_metal_image *image = &chain->images[indices[idx]];
+ 
+-      if (!wsi->sw) {
++      if (!wsi_metal_cpu(wsi)) {
+          /* Free the command buffers recording the drawable present, in case
+           * they retain any references */
+          for (uint32_t queue_idx = 0; queue_idx < queue_count; queue_idx++) {
+@@ -685,6 +1084,14 @@
+    wsi_metal_release_present_info(present_info);
+ }
+ 
++static void
++wsi_metal_wait_render(void *chain_ptr, uint64_t fence)
++{
++   struct wsi_metal_swapchain *chain = chain_ptr;
++   VkFence f = (VkFence)fence;
++   chain->base.wsi->WaitForFences(chain->base.device, 1, &f, true, ~0ull);
++}
++
+ static VkResult
+ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index,
+@@ -705,7 +1112,20 @@
+          present_id);
+    }
+ 
+-   if (wsi_chain->wsi->sw) {
++   if (image->zc_cur) {
++      wsi_metal_layer_present_async(chain->blit_context, image_index, &image->drawable,
++                                    wsi_metal_zc_done, chain, image_index);
++   } else if (wsi_metal_cpu(wsi_chain->wsi) && chain->blit_context &&
++              wsi_metal_layer_blit_mode(chain->blit_context) != 1) {
++      wsi_metal_layer_blit_and_present_async(chain->blit_context, image_index,
++         &image->drawable, image->base.cpu_map,
++         chain->extent.width, chain->extent.height,
++         image->base.row_pitches[0],
++         wsi_chain->wsi->sw ? NULL : wsi_metal_wait_render, chain,
++         (uint64_t)wsi_chain->fences[image_index]);
++   } else if (wsi_metal_cpu(wsi_chain->wsi)) {
++      if (!wsi_chain->wsi->sw)
++         wsi_chain->wsi->WaitForFences(wsi_chain->device, 1, &wsi_chain->fences[image_index], true, ~0ull);
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+          &image->drawable,
+          image->base.cpu_map,
+@@ -782,7 +1202,7 @@
+    struct wsi_image *image = &metal_image->base;
+ 
+    /* Software backends can just call common and return */
+-   if (wsi->sw) {
++   if (wsi_metal_cpu(wsi)) {
+       wsi_destroy_image(chain, image);
+       return;
+    }
+@@ -823,7 +1243,7 @@
+    VkResult result = wsi_create_image(chain, info, image);
+ 
+    /* Software backends can just call common and return */
+-   if (wsi->sw || result != VK_SUCCESS)
++   if (wsi_metal_cpu(wsi) || result != VK_SUCCESS)
+       return result;
+ 
+    /* We perform blit through rendering */
+@@ -845,6 +1265,10 @@
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (chain->blit_context)
++      wsi_metal_layer_blit_drain(chain->blit_context);
++   wsi_metal_zc_teardown(chain);
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -856,7 +1280,7 @@
+          wsi_metal_destroy_image(chain, image);
+    }
+ 
+-   if (chain->base.wsi->sw)
++   if (wsi_metal_cpu(chain->base.wsi))
+       wsi_destroy_metal_layer_blit_context(chain->blit_context);
+ 
+    wsi_metal_release_present_info(chain->present_info);
+@@ -899,8 +1323,8 @@
+     * be blitting to the drawable, which means rendering, we can
+     * set the framebuffer only usage.
+     */
+-   const bool layer_opaque = opaque_composition && wsi_device->sw;
+-   const bool framebuffer_only = !wsi_device->sw;
++   const bool layer_opaque = opaque_composition && wsi_metal_cpu(wsi_device);
++   const bool framebuffer_only = !wsi_metal_cpu(wsi_device);
+ 
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+@@ -920,7 +1344,7 @@
+     * Metal backend that uses MTLTexture as render target. The software path
+     * will render to a CPU texture, and blit it to the presentation MTLTexture
+     * at the last moment. */
+-   const bool is_sw_driver = wsi_device->sw;
++   const bool is_sw_driver = wsi_metal_cpu(wsi_device);
+    struct wsi_cpu_image_params cpu_params = {
+       .base.image_type = WSI_IMAGE_TYPE_CPU,
+    };
+@@ -974,8 +1398,10 @@
+       created_image_count++;
+    }
+ 
+-   if (is_sw_driver)
+-      chain->blit_context = wsi_create_metal_layer_blit_context();
++   if (is_sw_driver) {
++      chain->blit_context = wsi_create_metal_layer_blit_context(chain->base.image_count);
++      wsi_metal_zc_setup(chain);
++   }
+ 
+    *swapchain_out = &chain->base;
+ 
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -10,6 +10,7 @@
+ 
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#import <IOSurface/IOSurface.h>
+ 
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+@@ -295,36 +296,257 @@
+    }
+ }
+ 
++#define WSI_METAL_BLIT_MAX_IMAGES 16
++
+ struct wsi_metal_layer_blit_context {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> commandQueue;
++   /* 0 = async worker (default), 1 = legacy sync path, 2 = cached buffers + sync */
++   int mode;
++   uint32_t image_count;
++   dispatch_queue_t queue;
++   dispatch_group_t busy[WSI_METAL_BLIT_MAX_IMAGES];
++   /* MTLBuffer imported once per swapchain image (host memory, no copy) */
++   void *buffer_ptr[WSI_METAL_BLIT_MAX_IMAGES];
++   NSUInteger buffer_len[WSI_METAL_BLIT_MAX_IMAGES];
++   id<MTLBuffer> buffer[WSI_METAL_BLIT_MAX_IMAGES];
+ };
+ 
+ struct wsi_metal_layer_blit_context *
+-wsi_create_metal_layer_blit_context()
++wsi_create_metal_layer_blit_context(uint32_t image_count)
+ {
+    @autoreleasepool {
+       struct wsi_metal_layer_blit_context *context = malloc(sizeof(struct wsi_metal_layer_blit_context));
++      if (!context)
++         return NULL;
+       memset((void*)context, 0, sizeof(*context));
+ 
+       context->device = MTLCreateSystemDefaultDevice();
+-      context->commandQueue = [context->device newCommandQueue];
++      if (context->device)
++         context->commandQueue = [context->device newCommandQueue];
+ 
++      const char *m = getenv("MESA_WSI_METAL_SYNC");
++      context->mode = m ? atoi(m) : 0;
++      if (image_count > WSI_METAL_BLIT_MAX_IMAGES)
++         context->mode = 1;
++      context->image_count = image_count;
++      if (context->mode == 0) {
++         context->queue = dispatch_queue_create("mesa.wsi.metal.present", DISPATCH_QUEUE_SERIAL);
++         for (uint32_t i = 0; i < image_count; i++)
++            context->busy[i] = dispatch_group_create();
++      }
++
+       return context;
+    }
+ }
+ 
++int
++wsi_metal_layer_blit_mode(const struct wsi_metal_layer_blit_context *context)
++{
++   return context ? context->mode : 1;
++}
++
+ void
++wsi_metal_layer_blit_wait_image(struct wsi_metal_layer_blit_context *context,
++   uint32_t image_index)
++{
++   if (context && context->mode == 0 && image_index < context->image_count)
++      dispatch_group_wait(context->busy[image_index], DISPATCH_TIME_FOREVER);
++}
++
++void
++wsi_metal_layer_blit_drain(struct wsi_metal_layer_blit_context *context)
++{
++   if (!context || context->mode != 0)
++      return;
++   for (uint32_t i = 0; i < context->image_count; i++)
++      dispatch_group_wait(context->busy[i], DISPATCH_TIME_FOREVER);
++}
++
++void
+ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context)
+ {
++   if (!context)
++      return;
++   wsi_metal_layer_blit_drain(context);
++   for (uint32_t i = 0; i < WSI_METAL_BLIT_MAX_IMAGES; i++) {
++      [context->buffer[i] release];
++      context->buffer[i] = nil;
++      if (context->busy[i])
++         dispatch_release(context->busy[i]);
++   }
++   if (context->queue)
++      dispatch_release(context->queue);
+    [context->commandQueue release];
+    [context->device release];
+    context->device = nil;
+    context->commandQueue = nil;
+    free(context);
++}
++
++static id<MTLBuffer>
++wsi_metal_layer_cached_buffer(struct wsi_metal_layer_blit_context *context,
++   uint32_t image_index, void *buffer, NSUInteger len)
++{
++   if (context->buffer[image_index] &&
++       context->buffer_ptr[image_index] == buffer &&
++       context->buffer_len[image_index] == len)
++      return context->buffer[image_index];
++
++   [context->buffer[image_index] release];
++   context->buffer[image_index] = [context->device newBufferWithBytesNoCopy:buffer
++      length:len
++      options:MTLResourceStorageModeShared
++      deallocator:nil];
++   context->buffer_ptr[image_index] = buffer;
++   context->buffer_len[image_index] = len;
++   return context->buffer[image_index];
++}
++
++static void
++wsi_metal_layer_encode_copy(id<MTLCommandBuffer> commandBuffer, id<MTLBuffer> image_buffer,
++   id<CAMetalDrawable> drawable, uint32_t width, uint32_t height, uint32_t row_pitch)
++{
++   NSUInteger image_size = (NSUInteger)height * row_pitch;
++   id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
++   [commandEncoder copyFromBuffer:image_buffer
++      sourceOffset:0
++      sourceBytesPerRow:row_pitch
++      sourceBytesPerImage:image_size
++      sourceSize:MTLSizeMake(width, height, 1)
++      toTexture:drawable.texture
++      destinationSlice:0
++      destinationLevel:0
++      destinationOrigin:MTLOriginMake(0, 0, 0)];
++   [commandEncoder endEncoding];
++   [commandBuffer presentDrawable:drawable];
++}
++
++void
++wsi_metal_layer_blit_and_present_async(struct wsi_metal_layer_blit_context *context,
++   uint32_t image_index, CAMetalDrawable **drawable_ptr, void *buffer,
++   uint32_t width, uint32_t height, uint32_t row_pitch,
++   void (*wait_render)(void *, uint64_t), void *wait_data, uint64_t wait_arg)
++{
++   @autoreleasepool {
++      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)*drawable_ptr;
++      *drawable_ptr = nil;
++
++      NSUInteger image_size = (NSUInteger)height * row_pitch;
++      id<MTLBuffer> image_buffer =
++         [wsi_metal_layer_cached_buffer(context, image_index, buffer, image_size) retain];
++
++      if (context->mode != 0) {
++         if (wait_render)
++            wait_render(wait_data, wait_arg);
++         id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
++         wsi_metal_layer_encode_copy(commandBuffer, image_buffer, drawable, width, height, row_pitch);
++         [commandBuffer commit];
++         [image_buffer release];
++         [drawable release];
++         return;
++      }
++
++      dispatch_group_t group = context->busy[image_index];
++      id<MTLCommandQueue> queue = context->commandQueue;
++      dispatch_group_enter(group);
++      dispatch_async(context->queue, ^{
++         @autoreleasepool {
++            if (wait_render)
++               wait_render(wait_data, wait_arg);
++            id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
++            wsi_metal_layer_encode_copy(commandBuffer, image_buffer, drawable, width, height, row_pitch);
++            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++               (void)cb;
++               dispatch_group_leave(group);
++            }];
++            [commandBuffer commit];
++            [image_buffer release];
++            [drawable release];
++         }
++      });
++   }
+ }
+ 
++bool
++wsi_metal_drawable_iosurface(CAMetalDrawable *drawable_ptr, void **ios,
++   uint32_t *sid, uint32_t *width, uint32_t *height, uint32_t *bpr,
++   uint32_t *pixel_format, uint64_t *alloc, uint32_t *planes)
++{
++   @autoreleasepool {
++      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
++      IOSurfaceRef s = (IOSurfaceRef)drawable.texture.iosurface;
++      if (!s)
++         return false;
++      *ios = (void *)s;
++      *sid = IOSurfaceGetID(s);
++      *width = (uint32_t)IOSurfaceGetWidth(s);
++      *height = (uint32_t)IOSurfaceGetHeight(s);
++      *bpr = (uint32_t)IOSurfaceGetBytesPerRow(s);
++      *pixel_format = (uint32_t)IOSurfaceGetPixelFormat(s);
++      *alloc = (uint64_t)IOSurfaceGetAllocSize(s);
++      *planes = (uint32_t)IOSurfaceGetPlaneCount(s);
++      return true;
++   }
++}
++
++void *
++wsi_metal_iosurface_base(void *ios)
++{
++   IOSurfaceRef s = (IOSurfaceRef)ios;
++   if (IOSurfaceLock(s, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL) != kIOReturnSuccess)
++      return NULL;
++   void *base = IOSurfaceGetBaseAddress(s);
++   IOSurfaceUnlock(s, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, NULL);
++   return base;
++}
++
+ void
++wsi_metal_iosurface_bump(void *ios)
++{
++   IOSurfaceRef s = (IOSurfaceRef)ios;
++   if (IOSurfaceLock(s, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
++      IOSurfaceUnlock(s, kIOSurfaceLockAvoidSync, NULL);
++}
++
++void
++wsi_metal_iosurface_retain(void *ios)
++{
++   CFRetain((CFTypeRef)ios);
++}
++
++void
++wsi_metal_iosurface_release(void *ios)
++{
++   CFRelease((CFTypeRef)ios);
++}
++
++void
++wsi_metal_layer_present_async(struct wsi_metal_layer_blit_context *context,
++   uint32_t image_index, CAMetalDrawable **drawable_ptr,
++   void (*before_present)(void *, uint64_t), void *data, uint64_t arg)
++{
++   id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)*drawable_ptr;
++   *drawable_ptr = nil;
++   if (!context || context->mode != 0) {
++      before_present(data, arg);
++      @autoreleasepool { [drawable present]; }
++      [drawable release];
++      return;
++   }
++   dispatch_group_t group = context->busy[image_index];
++   dispatch_group_enter(group);
++   dispatch_async(context->queue, ^{
++      @autoreleasepool {
++         before_present(data, arg);
++         [drawable present];
++         [drawable release];
++      }
++      dispatch_group_leave(group);
++   });
++}
++
++void
+ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+    CAMetalDrawable **drawable_ptr, void *buffer,
+    uint32_t width, uint32_t height, uint32_t row_pitch)
+@@ -335,7 +557,7 @@
+       id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
+       id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
+ 
+-      NSUInteger image_size = height * row_pitch;
++      NSUInteger image_size = (NSUInteger)height * row_pitch;
+       id<MTLBuffer> image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
+          length:image_size
+          options:MTLResourceStorageModeShared

@@ -1,0 +1,20 @@
+[package]
+name = "rdna4_air2spirv"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "Standalone C ABI shared library wrapping metal2vulkan (LGPL-3.0) for RDNA4intosh"
+publish = false
+
+[lib]
+name = "rdna4_air2spirv"
+crate-type = ["cdylib"]
+
+[dependencies]
+metal2vulkan = { path = "../metal2vulkan" }
+libc = "0.2"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = false

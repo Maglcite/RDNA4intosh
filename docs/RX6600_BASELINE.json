@@ -1,0 +1,160 @@
+{
+  "schema_version": "1.0.0",
+  "captured_utc": "2026-12-11T00:55:00Z",
+  "host": {
+    "os_product": "macOS",
+    "os_version": "26.7.3",
+    "os_build": "25G342",
+    "kernel": "Darwin 25.6.0 x86_64",
+    "cpu_model": "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+    "cpu_logical_cores": 16,
+    "igpu": {
+      "name": "Intel UHD Graphics 630",
+      "vendor_id": "0x8086",
+      "device_id": "0x3e9b",
+      "revision_id": "0x0002",
+      "vram_mb": 2048
+    },
+    "egpu": {
+      "name": "AMD Radeon RX 6600",
+      "architecture": "RDNA 2 (Navi 23 / GFX1032)",
+      "vendor_id": "0x1002",
+      "device_id": "0x73ff",
+      "revision_id": "0x00c7",
+      "rom_revision": "113-23L86HMD2-DF2",
+      "bus": "Thunderbolt 3 (PCIe 3.0 x4 tunnel to x16 slot)",
+      "vram_gb": 8,
+      "compute_units": 28,
+      "stream_processors": 1792,
+      "boost_clock_ghz": 2.491,
+      "theoretical_fp32_tflops": 8.928,
+      "memory_bus_bits": 128,
+      "memory_rate_gbps": 14.0,
+      "theoretical_vram_bandwidth_gb_s": 224.0,
+      "infinity_cache_mb": 32,
+      "is_removable": true
+    }
+  },
+  "unigine_heaven_4_0": {
+    "source_report": "/Users/mag/Documents/Unigine_Heaven_Benchmark_4.0_20261210_1632.html",
+    "render_api": "OpenGL",
+    "mode": "1600x900 8xAA windowed",
+    "preset": "Extreme",
+    "fps": 55.8,
+    "score": 1407,
+    "min_fps": 9.7,
+    "max_fps": 108.3,
+    "avg_frame_ms": 17.921
+  },
+  "metal_benchmark": {
+    "binary": "benchmarks/rx6600_metal_bench",
+    "driver": "Apple AMDRadeonX6000MTLDriver (Metal 3)",
+    "device": {
+      "name": "AMD Radeon RX 6600",
+      "registry_id": 4294968719,
+      "registry_id_hex": "0x000000010000058f",
+      "recommended_max_working_set_bytes": 8573157376,
+      "recommended_max_working_set_mib": 8176.0,
+      "has_unified_memory": false,
+      "is_low_power": false,
+      "is_removable": true,
+      "is_headless": false,
+      "supports_8x_msaa": true
+    },
+    "pcie_tb3_transfer": {
+      "h2d_64mib_gb_s": 2.58066,
+      "d2h_64mib_gb_s": 2.38558,
+      "h2d_64mib_ms": 26.0046,
+      "d2h_64mib_ms": 28.131,
+      "h2d_256mib_gb_s": 2.58258,
+      "d2h_256mib_gb_s": 2.44174,
+      "h2d_256mib_ms": 103.941,
+      "d2h_256mib_ms": 109.936,
+      "integrity_ok": true
+    },
+    "submission_rate": {
+      "single_cb_draw_count": 5000,
+      "single_cb_encode_us_per_draw": 0.0737042,
+      "single_cb_draws_per_sec": 13567748,
+      "single_cb_total_ms": 1.68327,
+      "cb_submit_count": 5000,
+      "cb_encode_commit_us": 92.3325,
+      "cb_submits_per_sec": 10700.5,
+      "cb_submit_total_ms": 467.268,
+      "sync_roundtrip_latency_us": 228.377
+    },
+    "msaa8x_pbr_1600x900": {
+      "resolution": "1600x900",
+      "msaa_samples": 8,
+      "triangles_per_frame": 131072,
+      "frames_measured": 250,
+      "fps": 982.486,
+      "avg_frame_ms": 1.01783,
+      "gpu_avg_ms": 1.00106,
+      "gpu_min_ms": 0.91608,
+      "gpu_p99_ms": 1.05384,
+      "gpu_max_ms": 1.05588,
+      "resolve_checksum": 2979322
+    },
+    "geometry_2m_tris_1600x900": {
+      "resolution": "1600x900",
+      "triangles_per_frame": 2000000,
+      "frames_measured": 150,
+      "fps": 2171.79,
+      "avg_frame_ms": 0.460449,
+      "gpu_avg_ms": 0.451129,
+      "mtris_per_sec": 4343.58,
+      "checksum": 807936
+    },
+    "vram_and_compute": {
+      "vram_256mib_copy_wall_gb_s": 192.665,
+      "vram_256mib_copy_gpu_gb_s": 194.534,
+      "vram_efficiency_pct_of_224": 86.85,
+      "infinity_cache_8mib_copy_wall_gb_s": 449.842,
+      "infinity_cache_8mib_copy_gpu_gb_s": 493.75,
+      "fp32_fma_wall_tflops": 8.49291,
+      "fp32_fma_gpu_tflops": 8.54707,
+      "fp32_efficiency_pct_of_8_93": 95.73,
+      "fp32_check_value": 30.5821
+    }
+  },
+  "opengl_benchmark": {
+    "binary": "benchmarks/rx6600_gl_bench",
+    "driver": "Apple AMDRadeonX6000GLDriver (4.1 ATI-7.1.8)",
+    "gl_context": {
+      "vendor": "ATI Technologies Inc.",
+      "renderer": "AMD Radeon RX 6600 OpenGL Engine",
+      "version": "4.1 ATI-7.1.8",
+      "glsl_version": "4.10",
+      "cgl_renderer_id": 16915974,
+      "cgl_renderer_id_hex": "0x01021e06",
+      "vram_mb": 8176,
+      "cgl_offline_renderer": true
+    },
+    "msaa8x_pbr_1600x900": {
+      "resolution": "1600x900",
+      "msaa_samples": 8,
+      "triangles_per_frame": 131072,
+      "frames_measured": 250,
+      "fps": 738.51,
+      "avg_frame_ms": 1.35408,
+      "gl_time_elapsed_pipelined_min_ms": 4.64736,
+      "gl_time_elapsed_pipelined_p99_ms": 5.1144,
+      "gl_time_elapsed_pipelined_max_ms": 5.13824,
+      "gl_time_elapsed_note": "On 4.1 ATI-7.1.8 with 3-in-flight GLsync frames, GL_TIME_ELAPSED reflects queued pipeline residency (~3.5x single-frame wall avg).",
+      "resolve_checksum": 2978147
+    },
+    "draw_call_rate": {
+      "draw_count": 5000,
+      "cpu_us_per_draw": 0.593732,
+      "cpu_draws_per_sec": 1684261,
+      "total_ms": 4.24106,
+      "sustained_draws_per_sec": 1178952
+    }
+  },
+  "api_comparison_same_hardware": {
+    "metal_vs_opengl_pbr_8xmsaa_speedup": 1.33036,
+    "metal_vs_opengl_draw_cpu_overhead_reduction_x": 8.0556,
+    "notes": "Measured back-to-back on the exact same live AMD Radeon RX 6600 eGPU executing identical 131,072-triangle 1600x900 8x MSAA 3-light Cook-Torrance PBR geometry/shaders (resolve checksum match within 0.04%)."
+  }
+}

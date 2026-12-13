@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer OutBuf {
+    uint data[];
+} dst;
+
+layout(push_constant) uniform PushConsts {
+    uint base_offset;
+    uint scale;
+    uint bias;
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.count) {
+        uint g = pc.base_offset + idx;
+        dst.data[idx] = g * pc.scale + pc.bias;
+    }
+}

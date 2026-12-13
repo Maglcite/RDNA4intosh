@@ -1,0 +1,650 @@
+diff --git a/meson.build b/meson.build
+index 7b656ca..84db3b7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -793,6 +793,10 @@ endif
+ # even if driver foo requires 2.4.0 and driver bar requires 2.4.3, if foo and
+ # bar are both on use 2.4.3 for both of them
+ dep_libdrm_amdgpu = null_dep
++if with_amd_vk and host_machine.system() == 'darwin'
++  # RDNA4intosh: addrlib's Apple branch wants private addrExtDef.h; use generic path
++  add_project_arguments('-DHAVE_TSERVER=1', language : ['c', 'cpp'])
++endif
+ dep_libdrm_intel = null_dep
+ 
+ _drm_ver = '2.4.109'
+@@ -804,7 +808,7 @@ _libdrm_checks = {
+   },
+   'amdgpu': {
+     'version': '2.4.133',
+-    'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
++    'enabled': (with_amd_vk and not with_platform_windows and host_machine.system() != 'darwin') or with_gallium_radeonsi,
+   },
+ }
+ 
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 62a2fc9..6489192 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -1686,8 +1686,12 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
+    /* BIG_PAGE is supported since gfx10.3 and requires VRAM. VRAM is only guaranteed
+     * with AMDGPU_GEM_CREATE_DISCARDABLE.
+     */
++#ifdef __APPLE__
++   info->discardable_allows_big_page = false;
++#else
+    info->discardable_allows_big_page = info->gfx_level >= GFX10_3 && info->gfx_level < GFX12 &&
+                                        info->has_dedicated_vram;
++#endif
+ 
+    /* Compute the scratch WAVESIZE granularity in bytes. */
+    info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index f6384ac..0b0d57b 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -208,7 +208,13 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if host_machine.system() == 'darwin'
++  # RDNA4intosh: dual-transport IOKit + RDNA4_SIM ac_drm_* winsys layer
++  amd_common_files += files(
++    'apple/ac_apple_iokit.c',
++    'apple/rdna4_bridge.c',
++  )
++elif not with_platform_windows
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+@@ -243,7 +249,7 @@ libamd_common = static_library(
+   'amd_common',
+   [amd_common_files, gfx10_format_table_c],
+   include_directories : [
+-    inc_include, inc_src, inc_amd, inc_virtio_gpu,
++    inc_include, inc_src, inc_amd, inc_virtio_gpu, inc_amd_apple,
+   ],
+   dependencies : [dep_llvm.partial_dependency(compile_args: true, includes: true)] + [
+     dep_thread, dep_elf, dep_libdrm_amdgpu, dep_valgrind, dep_zstd,
+diff --git a/src/amd/meson.build b/src/amd/meson.build
+index bc59e7a..b36bf02 100644
+--- a/src/amd/meson.build
++++ b/src/amd/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ inc_amd = include_directories('.')
++inc_amd_apple = host_machine.system() == 'darwin' ? include_directories('common/apple') : []
+ 
+ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 12690a2..ac7ec2e 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -275,6 +275,14 @@ if with_platform_android
+   radv_deps += dep_android
+ endif
+ 
++if host_machine.system() == 'darwin'
++  # RDNA4intosh: IOKit + CoreFoundation for live hardware mode, plus weak entrypoints
++  radv_deps += [dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])]
++  radv_darwin_link_args = ['-Wl,-undefined,dynamic_lookup']
++else
++  radv_darwin_link_args = []
++endif
++
+ radv_build_id = get_option('radv-build-id')
+ if radv_build_id != ''
+   radv_flags += '-DRADV_BUILD_ID_OVERRIDE="' + radv_build_id + '"'
+@@ -291,7 +299,7 @@ libvulkan_radeon = shared_library(
+   vs_module_defs : vulkan_api_def,
+   include_directories : [
+     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
+-    inc_util, inc_virtio_gpu
++    inc_util, inc_virtio_gpu, inc_amd_apple
+   ],
+   link_with : [
+     libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
+@@ -306,7 +314,7 @@ libvulkan_radeon = shared_library(
+   c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+   cpp_args : [radv_flags, cpp_msvc_compat_args],
+   link_args : [
+-    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
++    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args, radv_darwin_link_args,
+   ],
+   link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index f5a9aad..04eb169 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -397,7 +397,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+          fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
+    }
+ 
++#ifdef __APPLE__
++   instance->vk.physical_devices.enumerate = radv_apple_enumerate_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index ebd9535..5191d4d 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -34,8 +34,11 @@
+ #include "radv_video.h"
+ #include "radv_wsi.h"
+ 
+-#ifdef _WIN32
++#if defined(_WIN32)
+ typedef void *drmDevicePtr;
++#elif defined(__APPLE__)
++#include "drm-uapi/amdgpu_drm.h"
++#include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+ #else
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "util/os_drm.h"
+@@ -103,6 +106,11 @@ radv_sparse_enabled(const struct radv_physical_device *pdev)
+    if (instance->queue_disable_flags & RADV_QUEUE_DISABLE_SPARSE)
+       return false;
+ 
++#ifdef __APPLE__
++   /* Sparse PRT unbacked residency is not advertised on macOS RDNA4Core. */
++   return false;
++#endif
++
+    /* Vulkan requires at least 2 GiB of sparse address space. */
+    if (pdev->info.sparse_va_size < (1ull << 31))
+       return false;
+@@ -728,11 +736,17 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_extended_flags = true,
+       .KHR_external_fence = true,
++#ifndef __APPLE__
+       .KHR_external_fence_fd = true,
++#endif
+       .KHR_external_memory = true,
++#ifndef __APPLE__
+       .KHR_external_memory_fd = true,
++#endif
+       .KHR_external_semaphore = true,
++#ifndef __APPLE__
+       .KHR_external_semaphore_fd = true,
++#endif
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10_3,
+       .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3,
+@@ -902,7 +916,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_legacy_vertex_attributes = !pdev->use_llvm,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
++#ifndef __APPLE__
+       .EXT_map_memory_placed = true,
++#endif
+       .EXT_memory_budget = true,
+       .EXT_memory_priority = true,
+       .EXT_mesh_shader = radv_taskmesh_enabled(pdev),
+@@ -1303,9 +1319,15 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .shaderSubgroupUniformControlFlow = true,
+ 
+       /* VK_EXT_map_memory_placed */
++#ifdef __APPLE__
++      .memoryMapPlaced = false,
++      .memoryMapRangePlaced = false,
++      .memoryUnmapReserve = false,
++#else
+       .memoryMapPlaced = true,
+       .memoryMapRangePlaced = false,
+       .memoryUnmapReserve = !pdev->info.is_virtio,
++#endif
+ 
+       /* VK_EXT_multi_draw */
+       .multiDraw = true,
+@@ -2641,8 +2663,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ #else
+    VkResult result;
+    int fd = -1;
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+    enum radv_drm_device_type drm_device_type;
++#ifdef __APPLE__
++   /* RDNA4intosh: dual-transport IOKit / RDNA4_SIM bridge (no DRM node, fd stays -1) */
++   const char *path = "RDNA4Core";
++   drm_device_type = RADV_DRM_DEVICE_APPLE_IOKIT;
++#else
++   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+    drmVersionPtr version;
+ 
+    fd = open(path, O_RDWR | O_CLOEXEC);
+@@ -2681,6 +2708,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+                        path);
+    }
+    drmFreeVersion(version);
++#endif
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+       fprintf(stderr, "radv: info: Found device '%s'.\n", path);
+@@ -2745,6 +2773,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->sync_types[num_sync_types++] = NULL;
+    pdev->vk.supported_sync_types = pdev->sync_types;
+ 
++#ifndef __APPLE__
+    if (instance->vk.enabled_extensions.KHR_display) {
+       pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+       if (pdev->wsi_master_fd >= 0) {
+@@ -2763,6 +2792,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       if (fd != -1)
+          pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
+    }
++#endif
+ 
+    /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
+    if (!radv_is_gpu_supported(&pdev->info)) {
+@@ -2905,6 +2935,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
+    radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
+ 
++#ifdef __APPLE__
++   pdev->available_nodes = 0;
++   pdev->bus_info.domain = pdev->info.pci.domain;
++   pdev->bus_info.bus = pdev->info.pci.bus;
++   pdev->bus_info.dev = pdev->info.pci.dev;
++   pdev->bus_info.func = pdev->info.pci.func;
++#else
+    struct stat primary_stat = {0}, render_stat = {0};
+ 
+    pdev->available_nodes = drm_device->available_nodes;
+@@ -2925,6 +2962,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       goto fail;
+    }
+    pdev->render_devid = render_stat.st_rdev;
++#endif
+ 
+    if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
+       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
+@@ -2998,7 +3036,7 @@ fail_fd:
+ VkResult
+ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    bool supported_device = false;
+ 
+    if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
+@@ -3021,6 +3059,23 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+ #endif
+ }
+ 
++#ifdef __APPLE__
++VkResult
++radv_apple_enumerate_physical_devices(struct vk_instance *vk_instance)
++{
++   struct radv_physical_device *pdev = NULL;
++   VkResult result = radv_physical_device_try_create((struct radv_instance *)vk_instance, NULL, &pdev);
++
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ static void
+ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pdev, uint32_t *pCount,
+                                                  VkQueueFamilyProperties **pQueueFamilyProperties)
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 0ca9fe8..51eb6e7 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -76,6 +76,7 @@ enum radv_drm_device_type {
+    RADV_DRM_DEVICE_AMDGPU,
+    RADV_DRM_DEVICE_AMDGPU_VPIPE,
+    RADV_DRM_DEVICE_VIRTIO,
++   RADV_DRM_DEVICE_APPLE_IOKIT,
+ };
+ 
+ struct radv_physical_device {
+@@ -279,6 +280,10 @@ bool radv_use_bvh8(const struct radv_physical_device *pdev);
+ 
+ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+ 
++#ifdef __APPLE__
++VkResult radv_apple_enumerate_physical_devices(struct vk_instance *vk_instance);
++#endif
++
+ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
+                                     struct vk_physical_device **out);
+ 
+diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
+index a03c6fc..f501332 100644
+--- a/src/amd/vulkan/radv_wsi.c
++++ b/src/amd/vulkan/radv_wsi.c
+@@ -39,6 +39,11 @@ radv_wsi_set_memory_ownership(VkDevice _device, VkDeviceMemory _mem, VkBool32 ow
+ static struct vk_queue *
+ radv_wsi_get_prime_blit_queue(VkDevice _device)
+ {
++#ifdef __APPLE__
++   /* Blit swapchain images on the application's queue on macOS. */
++   (void)_device;
++   return NULL;
++#else
+    VK_FROM_HANDLE(radv_device, device, _device);
+    struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+@@ -90,6 +95,7 @@ radv_wsi_get_prime_blit_queue(VkDevice _device)
+ 
+    simple_mtx_unlock(&device->blit_queue_mtx);
+    return NULL;
++#endif
+ }
+ 
+ VkResult
+@@ -99,7 +105,13 @@ radv_init_wsi(struct radv_physical_device *pdev)
+ 
+    VkResult result =
+       wsi_device_init(&pdev->wsi_device, radv_physical_device_to_handle(pdev), radv_wsi_proc_addr, &instance->vk.alloc,
+-                      pdev->wsi_master_fd, &pdev->drirc.options, &(struct wsi_device_options){.sw_device = false});
++                      pdev->wsi_master_fd, &pdev->drirc.options, &(struct wsi_device_options){
++#ifdef __APPLE__
++                         .sw_device = true
++#else
++                         .sw_device = false
++#endif
++                      });
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/amd/vulkan/radv_wsi.h b/src/amd/vulkan/radv_wsi.h
+index 2ab3107..72c1eeb 100644
+--- a/src/amd/vulkan/radv_wsi.h
++++ b/src/amd/vulkan/radv_wsi.h
+@@ -14,7 +14,7 @@
+ #include "radv_physical_device.h"
+ 
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || defined(VK_USE_PLATFORM_XCB_KHR) || defined(VK_USE_PLATFORM_XLIB_KHR) ||   \
+-   defined(VK_USE_PLATFORM_DISPLAY_KHR)
++   defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(__APPLE__)
+ #define RADV_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+index 48f4b36..5773aae 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -27,6 +27,12 @@
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ 
++#ifdef __APPLE__
++#define RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws) true
++#else
++#define RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws) ((ws)->info.is_virtio)
++#endif
++
+ static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+ static void radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace);
+ 
+@@ -720,9 +726,9 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
+ 
+    assert(!bo->cpu_map);
+ 
+-#if HAVE_AMDGPU_VIRTIO
++#if HAVE_AMDGPU_VIRTIO || defined(__APPLE__)
+    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+-   if (ws->info.is_virtio) {
++   if (RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws)) {
+       /* We can't use DRM_AMDGPU_GEM_MMAP directly on virtio. Instead use bo_cpu_map since
+        * the virtio version will map the buffer at the given address (if not NULL).
+        */
+@@ -765,17 +771,23 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
+       return;
+ 
+    assert(bo->cpu_map);
++#ifdef __APPLE__
++   (void)replace;
++   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
++   ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
++#else
+    if (replace) {
+       (void)mmap(bo->cpu_map, bo->base.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    } else {
+ #if HAVE_AMDGPU_VIRTIO
+       struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+-      if (ws->info.is_virtio)
++      if (RADV_AMDGPU_BO_CPU_MAP_VIA_DEVICE(ws))
+          ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
+       else
+ #endif
+          munmap(bo->cpu_map, bo->base.size);
+    }
++#endif
+    bo->cpu_map = NULL;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 2a43542..3c2a353 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -6,7 +6,7 @@
+  */
+ 
+ #include <assert.h>
+-#include <libsync.h>
++#include "util/libsync.h"
+ #include <pthread.h>
+ #include <stdlib.h>
+ #include "drm-uapi/amdgpu_drm.h"
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index 552266e..47d49a9 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -359,7 +359,11 @@ radv_amdgpu_winsys_query_info(int fd, bool is_virtio, bool cache_compat, struct
+    info->base.ip[AMD_IP_SDMA].num_queues = MIN2(info->base.ip[AMD_IP_SDMA].num_queues, MAX_RINGS_PER_TYPE);
+    info->base.ip[AMD_IP_COMPUTE].num_queues = MIN2(info->base.ip[AMD_IP_COMPUTE].num_queues, MAX_RINGS_PER_TYPE);
+ 
++#ifdef __APPLE__
++   info->syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(ac_drm_device_get_sync_provider(dev));
++#else
+    info->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
++#endif
+ 
+    /* Determine which context priorities are supported. */
+    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
+diff --git a/src/util/u_sync_provider.h b/src/util/u_sync_provider.h
+index 1b556be..7a1b86f 100644
+--- a/src/util/u_sync_provider.h
++++ b/src/util/u_sync_provider.h
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifndef U_SYNC_PROVIDER_H
+diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
+index 3679129..59256c7 100644
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -60,6 +60,9 @@ vulkan_lite_runtime_deps = [
+ if dep_libdrm.found()
+   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+   vulkan_lite_runtime_deps += dep_libdrm
++elif host_machine.system() == 'darwin' and with_amd_vk
++  # RDNA4intosh: syncobjs come from util_sync_provider without libdrm
++  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+ endif
+ 
+ if with_platform_android
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98e..4e387bd 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -24,7 +24,9 @@
+ #include "vk_drm_syncobj.h"
+ 
+ #include <sched.h>
++#ifndef __APPLE__
+ #include <xf86drm.h>
++#endif
+ 
+ #include "drm-uapi/drm.h"
+ 
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 0a261f2..9cbbe3b 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -3654,7 +3654,7 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
+ 
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+       wsi_configure_buffer_image(chain, pCreateInfo,
+-                                 1 /* stride_align */,
++                                 params->stride_align ? params->stride_align : 1,
+                                  1 /* size_align */,
+                                  info);
+ 
+diff --git a/src/vulkan/wsi/wsi_common_headless.c b/src/vulkan/wsi/wsi_common_headless.c
+index 05906d4..7815d5e 100644
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -23,6 +23,8 @@
+ 
+ /** VK_EXT_headless_surface */
+ 
++#include <stdio.h>
++#include <stdlib.h>
+ #include "util/macros.h"
+ #include "util/timespec.h"
+ #include "vk_util.h"
+@@ -33,6 +35,42 @@
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ 
++#ifdef __APPLE__
++extern int rdna4_bridge_scanout_info(uint32_t *width, uint32_t *height,
++                                     uint32_t *pitch_bytes, uint32_t *surfaces);
++extern int rdna4_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height,
++                                uint32_t *pitch_bytes, void **cpu, size_t *len);
++extern int rdna4_bridge_present(uint32_t surface, int wait);
++
++static bool
++rdna4_wsi_has_display(const struct wsi_device *wsi_device,
++                      uint32_t *w, uint32_t *h, uint32_t *pitch, uint32_t *surfaces)
++{
++   if (!wsi_device->sw)
++      return false;
++   if (rdna4_bridge_scanout_info(w, h, pitch, surfaces) != 0)
++      return false;
++   return *surfaces >= 2;
++}
++
++static _Thread_local uint32_t rdna4_alloc_surface;
++static _Thread_local bool rdna4_alloc_shm_failed;
++
++static uint8_t *
++rdna4_alloc_shm(struct wsi_image *image, unsigned size)
++{
++   (void)image;
++   uint32_t w = 0, h = 0, pitch = 0;
++   void *cpu = NULL;
++   size_t len = 0;
++   if (rdna4_bridge_scanout(rdna4_alloc_surface, &w, &h, &pitch, &cpu, &len) != 0 || size > len) {
++      rdna4_alloc_shm_failed = true;
++      return NULL;
++   }
++   return (uint8_t *)cpu;
++}
++#endif
++
+ struct wsi_headless {
+    struct wsi_interface base;
+ };
+@@ -357,6 +395,9 @@ struct wsi_headless_image {
+ 
+ struct wsi_headless_swapchain {
+    struct wsi_swapchain base;
++#ifdef __APPLE__
++   bool display;
++#endif
+    struct wsi_headless_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
+@@ -440,6 +481,13 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    assert(image_index < chain->base.image_count);
+ 
++#ifdef __APPLE__
++   if (chain->display) {
++      int r = rdna4_bridge_present(1 + image_index, 1);
++      chain->images[image_index].busy_on_host = false;
++      return r < 0 ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++   }
++#endif
+    chain->images[image_index].busy_on_host = false;
+ 
+    return VK_SUCCESS;
+@@ -526,6 +574,20 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       cpu_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
++#ifdef __APPLE__
++      uint32_t dw = 0, dh = 0, dpitch = 0, dsurfaces = 0;
++      const bool fmt_ok = (pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
++                           pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB);
++      if (fmt_ok &&
++          rdna4_wsi_has_display(wsi_device, &dw, &dh, &dpitch, &dsurfaces) &&
++          pCreateInfo->imageExtent.width == dw &&
++          pCreateInfo->imageExtent.height == dh &&
++          num_images <= (int)dsurfaces - 1) {
++         cpu_params.alloc_shm = rdna4_alloc_shm;
++         cpu_params.stride_align = 256;
++         chain->display = true;
++      }
++#endif
+       image_params = &cpu_params.base;
+    } else {
+       drm_params = (struct wsi_drm_image_params) {
+@@ -559,10 +621,22 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+    uint32_t image = 0;
+    for (; image < chain->base.image_count; image++) {
++#ifdef __APPLE__
++      rdna4_alloc_surface = 1 + image;
++      rdna4_alloc_shm_failed = false;
++#endif
+       result = wsi_create_image(&chain->base, &chain->base.image_info,
+                                 &chain->images[image].base);
+       if (result != VK_SUCCESS)
+          goto fail_destroy_images;
++#ifdef __APPLE__
++      if (chain->display && rdna4_alloc_shm_failed) {
++         chain->display = false;
++         wsi_destroy_image(&chain->base, &chain->images[image].base);
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail_destroy_images;
++      }
++#endif
+ 
+       chain->images[image].busy_on_host = false;
+       chain->images[image].busy_on_device = false;
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 58b592a..6805723 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -59,6 +59,9 @@ struct wsi_cpu_image_params {
+    struct wsi_base_image_params base;
+ 
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
++
++   /* Row pitch alignment of the buffer images in bytes (0: 1) */
++   uint32_t stride_align;
+ };
+ 
+ struct wsi_drm_image_params {

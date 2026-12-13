@@ -1,0 +1,350 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -395,6 +395,13 @@
+       mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
+       return;
+    }
++   /* Never persist an empty header-only VkPipelineCache (<= 36 bytes on RADV),
++    * because Mesa's disk_cache_write_item_to_disk() refuses to overwrite
++    * existing files, which would permanently poison the key on disk. */
++   if (size <= 36) {
++      u_rwlock_rdunlock(&pg->pipeline_cache_lock);
++      return;
++   }
+    if (pg->pipeline_cache_size == size) {
+       u_rwlock_rdunlock(&pg->pipeline_cache_lock);
+       return;
+@@ -407,10 +414,11 @@
+    result = VKSCR(GetPipelineCacheData)(screen->dev, pg->pipeline_cache, &size, pipeline_data);
+    u_rwlock_rdunlock(&pg->pipeline_cache_lock);
+    if (result == VK_SUCCESS) {
+-      pg->pipeline_cache_size = size;
+-
+       cache_key key;
+       disk_cache_compute_key(screen->disk_cache, pg->blake3, sizeof(pg->blake3), key);
++      if (pg->pipeline_cache_size > 0)
++         disk_cache_remove(screen->disk_cache, key);
++      pg->pipeline_cache_size = size;
+       disk_cache_put_nocopy(screen->disk_cache, key, pipeline_data, size, NULL);
+    } else {
+       mesa_loge("ZINK: vkGetPipelineCacheData failed (%s)", vk_Result_to_str(result));
+@@ -435,8 +443,7 @@
+    struct zink_program *pg = data;
+    struct zink_screen *screen = gdata;
+ 
+-   VkPipelineCacheCreateInfo pcci;
+-   pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++   VkPipelineCacheCreateInfo pcci;   pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pcci.pNext = NULL;
+    pcci.flags = screen->info.have_EXT_pipeline_creation_cache_control ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
+    pcci.initialDataSize = 0;
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2650,7 +2650,7 @@
+    state.optimal_key = state.shader_keys_optimal.key.val;
+    generate_gfx_program_modules_optimal(NULL, screen, prog, &state);
+    zink_screen_get_pipeline_cache(screen, &prog->base, true);
+-   if (!screen->info.have_EXT_shader_object) {
++   if (screen->info.have_EXT_graphics_pipeline_library && prog->libs && !prog->base.uses_shobj) {
+       simple_mtx_lock(&prog->libs->lock);
+       zink_create_pipeline_lib(screen, prog, &state);
+       simple_mtx_unlock(&prog->libs->lock);
+@@ -2695,7 +2695,7 @@
+       }
+       prog->draw_variant_objs[stage] = zm->obj;
+    }
+-   if (prog->libs && !screen->info.have_EXT_shader_object) {
++   if (screen->info.have_EXT_graphics_pipeline_library && prog->libs && !prog->base.uses_shobj) {
+       simple_mtx_lock(&prog->libs->lock);
+       create_pipeline_lib(screen, prog, &state, prog->draw_variant_objs);
+       simple_mtx_unlock(&prog->libs->lock);
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -1853,8 +1853,22 @@
+             new_res->barrier_access[shader == MESA_SHADER_COMPUTE] |= VK_ACCESS_UNIFORM_READ_BIT;
+             update_buf_bind_count(ctx, new_res, shader == MESA_SHADER_COMPUTE, false);
+          }
+-         zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
+-                                      new_res->gfx_barrier);
++         /* Exact fast-path: skip indirect buffer_barrier() when new_res is already
++          * bound in the current batch with UNIFORM_READ + gfx_barrier recorded
++          * (identical invariant under which zink_resource_memory_barrier() is a no-op). */
++         bool need_ubo_barrier = true;
++         if (zink_resource_usage_matches(new_res, ctx->bs) && !new_res->obj->transfer_rp) {
++            bool unordered = new_res->obj->unordered_write ||
++                             !zink_batch_usage_matches(new_res->obj->bo->writes.u, ctx->bs);
++            VkAccessFlags cur_access = unordered ? new_res->obj->unordered_access : new_res->obj->access;
++            VkPipelineStageFlags cur_stage = unordered ? new_res->obj->unordered_access_stage : new_res->obj->access_stage;
++            if ((cur_stage & new_res->gfx_barrier) == new_res->gfx_barrier &&
++                (cur_access & VK_ACCESS_UNIFORM_READ_BIT) == VK_ACCESS_UNIFORM_READ_BIT)
++               need_ubo_barrier = false;
++         }
++         if (need_ubo_barrier)
++            zink_screen(ctx->base.screen)->buffer_barrier(ctx, new_res, VK_ACCESS_UNIFORM_READ_BIT,
++                                         new_res->gfx_barrier);
+          zink_batch_resource_usage_set(ctx->bs, new_res, false, true);
+          if (!ctx->unordered_blitting)
+             zink_resource_disable_unordered(new_res, false);
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -1424,12 +1424,14 @@
+          if (ctx->dd.push_state_changed[pidx]) {
+             assert(bs->dd.db->base.b.width0 > bs->dd.db_offset + ctx->dd.db_size[pidx]);
+             for (unsigned i = 0; i < (is_compute ? 1 : ZINK_GFX_SHADER_COUNT); i++) {
++               /* mesh push consts pack as VS/TCS */
++               enum mesa_shader_stage stage = is_compute ? MESA_SHADER_COMPUTE : is_mesh && i <= MESA_SHADER_TESS_CTRL ? i + MESA_SHADER_TASK : i;
++               if (!(pg->dd.push_usage & BITFIELD_BIT(stage)))
++                  continue;
+                VkDescriptorGetInfoEXT info;
+                info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                info.pNext = NULL;
+                info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+-               /* mesh push consts pack as VS/TCS */
+-               enum mesa_shader_stage stage = is_compute ? MESA_SHADER_COMPUTE : is_mesh && i <= MESA_SHADER_TESS_CTRL ? i + MESA_SHADER_TASK : i;
+                info.data.pUniformBuffer = &ctx->di.db.ubos[stage][0];
+                uint64_t stage_offset = offset + (is_compute ? 0 : ctx->dd.db_offset[i]);
+                VKSCR(GetDescriptorEXT)(screen->dev, &info, screen->info.db_props.robustUniformBufferDescriptorSize,
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -32,6 +32,12 @@
+ #include "util/hash_table.h"
+ #include "util/u_dynarray.h"
+ 
++/* Declared in zink_screen.c (linked into libzink alongside nir_to_spirv.c).
++ * Must match ZINK_DEBUG_SPIRV / ZINK_DEBUG_VALIDATION in zink_types.h. */
++extern uint32_t zink_debug;
++#define NTV_ZINK_DEBUG_SPIRV      (1u << 1)
++#define NTV_ZINK_DEBUG_VALIDATION (1u << 3)
++
+ #define SLOT_UNSET ((unsigned char) -1)
+ 
+ static const SpvFPFastMathModeMask default_fp_mode =
+@@ -64,6 +70,7 @@
+ 
+    bool explicit_lod; //whether to set lod=0 for texture()
+    bool have_sparse;
++   bool emit_names;
+ 
+    struct spirv_builder builder;
+    nir_shader *nir;
+@@ -867,7 +874,7 @@
+                                                    sc, var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type, sc);
+ 
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    if (var->data.mode == nir_var_mem_push_const) {
+@@ -984,7 +991,7 @@
+                                                    var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassOutput);
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    if (var->data.precision == GLSL_PRECISION_MEDIUM || var->data.precision == GLSL_PRECISION_LOW) {
+@@ -1096,7 +1103,7 @@
+                                                    var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassPrivate);
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
+@@ -1116,7 +1123,7 @@
+                                                    var_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassFunction);
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
+@@ -1359,7 +1366,7 @@
+                                     SpvDecorationRelaxedPrecision);
+    }
+ 
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    if (var->data.fb_fetch_output)
+@@ -1399,9 +1406,11 @@
+ 
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          SpvStorageClassUniformConstant);
+-   char buf[128];
+-   snprintf(buf, sizeof(buf), "sampler_%u", var->data.driver_location);
+-   spirv_builder_emit_name(&ctx->builder, var_id, buf);
++   if (ctx->emit_names) {
++      char buf[128];
++      snprintf(buf, sizeof(buf), "sampler_%u", var->data.driver_location);
++      spirv_builder_emit_name(&ctx->builder, var_id, buf);
++   }
+    spirv_builder_emit_descriptor_set(&ctx->builder, var_id, var->data.descriptor_set);
+    spirv_builder_emit_binding(&ctx->builder, var_id, var->data.driver_location);
+    _mesa_hash_table_insert(ctx->vars, var, (void *)(intptr_t)var_id);
+@@ -1481,7 +1490,7 @@
+       if (runtime_array)
+          spirv_builder_emit_member_offset(&ctx->builder, struct_type, 1, 0);
+    }
+-   if (var->name) {
++   if (ctx->emit_names && var->name) {
+       char struct_name[100];
+       snprintf(struct_name, sizeof(struct_name), "struct_%s", var->name);
+       spirv_builder_emit_name(&ctx->builder, struct_type, struct_name);
+@@ -1508,7 +1517,7 @@
+                                                    array_type);
+    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                          ssbo ? SpvStorageClassStorageBuffer : SpvStorageClassUniform);
+-   if (var->name)
++   if (ctx->emit_names && var->name)
+       spirv_builder_emit_name(&ctx->builder, var_id, var->name);
+ 
+    if (aliased)
+@@ -2722,7 +2731,8 @@
+                                                    var_type);
+    SpvId var = spirv_builder_emit_var(&ctx->builder, pointer_type,
+                                       storage_class);
+-   spirv_builder_emit_name(&ctx->builder, var, name);
++   if (ctx->emit_names)
++      spirv_builder_emit_name(&ctx->builder, var, name);
+    spirv_builder_emit_builtin(&ctx->builder, var, builtin);
+ 
+    if (ctx->stage == MESA_SHADER_FRAGMENT) {
+@@ -5215,6 +5225,10 @@
+ 
+    ctx.stage = s->info.stage;
+    ctx.sinfo = sinfo;
++   /* Emit OpName debug annotations only when dumping/validating SPIR-V so
++    * freshly-compiled NIR and GLSL-disk-cache-deserialized NIR (which strips
++    * variable names) produce bit-identical SPIR-V for RADV's PSO disk cache. */
++   ctx.emit_names = (zink_debug & (NTV_ZINK_DEBUG_SPIRV | NTV_ZINK_DEBUG_VALIDATION)) != 0;
+    ctx.GLSL_std_450 = spirv_builder_import(&ctx.builder, "GLSL.std.450");
+    ctx.explicit_lod = true;
+    spirv_builder_emit_source(&ctx.builder, SpvSourceLanguageUnknown, 0);
+@@ -5286,7 +5300,8 @@
+    SpvId type_void_func = spirv_builder_type_function(&ctx.builder, type_void,
+                                                       NULL, 0);
+    SpvId entry_point = spirv_builder_new_id(&ctx.builder);
+-   spirv_builder_emit_name(&ctx.builder, entry_point, "main");
++   if (ctx.emit_names)
++      spirv_builder_emit_name(&ctx.builder, entry_point, "main");
+ 
+    ctx.vars = _mesa_hash_table_create(ctx.mem_ctx, _mesa_hash_pointer,
+                                       _mesa_key_pointer_equal);
+@@ -5505,12 +5520,14 @@
+          for (int i = 0; i < 3; i ++) {
+             sizes[i] = spirv_builder_spec_const_uint(&ctx.builder, 32);
+             spirv_builder_emit_specid(&ctx.builder, sizes[i], ids[i]);
+-            spirv_builder_emit_name(&ctx.builder, sizes[i], names[i]);
++            if (ctx.emit_names)
++               spirv_builder_emit_name(&ctx.builder, sizes[i], names[i]);
+          }
+          SpvId var_type = get_uvec_type(&ctx, 32, 3);
+          // Even when using LocalSizeId this need to be initialized for nir_intrinsic_load_workgroup_size
+          ctx.local_group_size_var = spirv_builder_spec_const_composite(&ctx.builder, var_type, sizes, 3);
+-         spirv_builder_emit_name(&ctx.builder, ctx.local_group_size_var, "gl_LocalGroupSizeARB");
++         if (ctx.emit_names)
++            spirv_builder_emit_name(&ctx.builder, ctx.local_group_size_var, "gl_LocalGroupSizeARB");
+ 
+          /* WorkgroupSize is deprecated in SPIR-V 1.6 */
+          if (sinfo->spirv_version >= SPIRV_VERSION(1, 6)) {
+@@ -5524,7 +5541,8 @@
+       if (s->info.cs.has_variable_shared_mem) {
+          ctx.shared_mem_size = spirv_builder_spec_const_uint(&ctx.builder, 32);
+          spirv_builder_emit_specid(&ctx.builder, ctx.shared_mem_size, ZINK_VARIABLE_SHARED_MEM);
+-         spirv_builder_emit_name(&ctx.builder, ctx.shared_mem_size, "variable_shared_mem");
++         if (ctx.emit_names)
++            spirv_builder_emit_name(&ctx.builder, ctx.shared_mem_size, "variable_shared_mem");
+       }
+       if (s->info.derivative_group) {
+          SpvCapability caps[] = { 0, SpvCapabilityComputeDerivativeGroupQuadsNV, SpvCapabilityComputeDerivativeGroupLinearNV };
+@@ -5578,7 +5596,8 @@
+ 
+    if (s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_discard) {
+       ctx.discard_func = spirv_builder_new_id(&ctx.builder);
+-      spirv_builder_emit_name(&ctx.builder, ctx.discard_func, "discard");
++      if (ctx.emit_names)
++         spirv_builder_emit_name(&ctx.builder, ctx.discard_func, "discard");
+       spirv_builder_function(&ctx.builder, ctx.discard_func, type_void,
+                              SpvFunctionControlMaskNone,
+                              type_void_func);
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -528,7 +528,32 @@
+ 
+    return (nir->info.bit_sizes_int | nir->info.bit_sizes_float) & bit_size;
+ }
++
++static void
++st_link_driver_shader(struct gl_context *ctx,
++                      struct gl_shader_program *shader_program)
++{
++   struct pipe_context *pctx = st_context(ctx)->pipe;
++   if (!pctx->link_shader)
++      return;
+ 
++   void *driver_handles[MESA_SHADER_MESH_STAGES];
++   memset(driver_handles, 0, sizeof(driver_handles));
++
++   for (uint32_t i = 0; i < MESA_SHADER_MESH_STAGES; ++i) {
++      struct gl_linked_shader *shader = shader_program->_LinkedShaders[i];
++      if (shader) {
++         struct gl_program *p = shader->Program;
++         if (p && p->variants) {
++            mesa_shader_stage type = shader->Stage;
++            driver_handles[type] = p->variants->driver_shader;
++         }
++      }
++   }
++
++   pctx->link_shader(pctx, driver_handles);
++}
++
+ static bool
+ st_link_glsl_to_nir(struct gl_context *ctx,
+                     struct gl_shader_program *shader_program)
+@@ -537,8 +562,11 @@
+    struct gl_linked_shader *linked_shader[MESA_SHADER_MESH_STAGES];
+    unsigned num_shaders = 0;
+ 
+-   /* Return early if we are loading the shader from on-disk cache */
++   /* Return early if we are loading the shader from on-disk cache, but still
++    * notify pctx->link_shader (e.g. Zink background precompile) once default
++    * driver variants are materialized by st_load_nir_from_disk_cache(). */
+    if (st_load_nir_from_disk_cache(ctx, shader_program)) {
++      st_link_driver_shader(ctx, shader_program);
+       return GL_TRUE;
+    }
+ 
+@@ -728,25 +756,8 @@
+       }
+    }
+ 
+-   struct pipe_context *pctx = st_context(ctx)->pipe;
+-   if (pctx->link_shader) {
+-      void *driver_handles[MESA_SHADER_MESH_STAGES];
+-      memset(driver_handles, 0, sizeof(driver_handles));
+-
+-      for (uint32_t i = 0; i < MESA_SHADER_MESH_STAGES; ++i) {
+-         struct gl_linked_shader *shader = shader_program->_LinkedShaders[i];
+-         if (shader) {
+-            struct gl_program *p = shader->Program;
+-            if (p && p->variants) {
+-               mesa_shader_stage type = shader->Stage;
+-               driver_handles[type] = p->variants->driver_shader;
+-            }
+-         }
+-      }
++   st_link_driver_shader(ctx, shader_program);
+ 
+-      pctx->link_shader(pctx, driver_handles);
+-   }
+-
+    return true;
+ }
+ 
